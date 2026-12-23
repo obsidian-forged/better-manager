@@ -62,6 +62,23 @@ test('item source chips preview and select the matching plugin without changing 
     choices.toggleItem(item);assert.equal(choices.itemSide(item),'local');assert.equal(choices.itemValue(item).enabled,true);
     assert.deepEqual(choices.result().value,local);
 });
+test('an absent plugin item reports no value so the row can show its removed state',()=>{
+    const local={Plugins:[{id:'tasks',enabled:true}]},remote={Plugins:[]};
+    const choices=new ConfigConflictChoices('absent',local,remote);choices.setFiles({},{});
+    const item={kind:'plugin',id:'tasks'};
+    assert.equal(choices.itemSide(item),'local');
+    choices.toggleItem(item);
+    assert.equal(choices.itemSide(item),'incoming');
+    assert.equal(choices.itemValue(item),undefined);
+});
+test('selecting a parent item clears finer overrides so the resolved value follows the visible choice',()=>{
+    const local={GROUPS:[{id:'g',name:'Local'}]},remote={GROUPS:[{id:'g',name:'Remote'}]};
+    const choices=new ConfigConflictChoices('parent',local,remote);choices.setFiles({},{});
+    choices.selectItem({kind:'path',id:'settings',path:['GROUPS','@g','name']},'incoming');
+    assert.equal(choices.itemValue({kind:'field',id:'GROUPS'})[0].name,'Remote');
+    choices.selectItem({kind:'field',id:'GROUPS'},'local');
+    assert.equal(choices.itemValue({kind:'field',id:'GROUPS'})[0].name,'Local');
+});
 test('a whole plugin-list choice stays below a finer per-plugin choice',()=>{
     const local={Plugins:[{id:'tasks',enabled:true,note:''},{id:'calendar',enabled:true,note:''}]};
     const remote={Plugins:[{id:'tasks',enabled:false,note:''},{id:'calendar',enabled:false,note:''}]};
@@ -288,4 +305,22 @@ test('on-demand choices resolve as one setting row without touching plugin recor
     const value=choices.result().value;
     assert.deepEqual(value.ON_DEMAND,remote.ON_DEMAND);
     assert.deepEqual(value.Plugins,local.Plugins);
+});
+
+test('an inline Ribbon choice keeps its identity across reordering and leaves other rows local', () => {
+    const local = { RIBBON_SETTINGS: [{ bpmUniqueId: 'x', visible: true }, { bpmUniqueId: 'y', visible: false }] };
+    const remote = { RIBBON_SETTINGS: [{ bpmUniqueId: 'y', visible: true }, { bpmUniqueId: 'x', visible: false }] };
+    const choices = new ConfigConflictChoices('ribbon', local, remote);
+    choices.setFiles({}, {});
+    const x = { kind: 'path', id: 'settings', path: ['RIBBON_SETTINGS', '@x'] };
+    const y = { kind: 'path', id: 'settings', path: ['RIBBON_SETTINGS', '@y'] };
+    choices.selectItem(x, 'incoming');
+    assert.equal(choices.itemSide(x), 'incoming');
+    assert.equal(choices.itemSide(y), 'local');
+    assert.deepEqual(choices.itemValue(x), { bpmUniqueId: 'x', visible: false });
+    assert.deepEqual(choices.result().value.RIBBON_SETTINGS,
+        [{ bpmUniqueId: 'x', visible: false }, { bpmUniqueId: 'y', visible: false }]);
+    assert.equal(local.RIBBON_SETTINGS[0].visible, true);
+    choices.selectItem(x, 'local');
+    assert.deepEqual(choices.result().value, local);
 });

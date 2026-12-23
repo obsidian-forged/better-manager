@@ -35,7 +35,6 @@ export class ProtectedConfigSession {
     private readonly privateCache: PrivateCacheWatch;
     private readonly sharedChanges: SharedConfigWatch;
     private stopPrivateWatch?: () => void;
-    private sharedTimer?: number;
     private privateWarningShown = false;
     private privateErrorShown = false;
     private sharedErrorShown = false;
@@ -143,7 +142,6 @@ export class ProtectedConfigSession {
         this.loaded = true;
         this.stopPrivateWatch = subscribeFileChanges(this.manager.app.vault.adapter as FileChangeAdapter, path => {
             this.privateCache.observe(path); this.sharedChanges.observe(path);
-            if (this.sharedChanges.includes(path)) this.scheduleSharedCheck();
         }, error => this.privateCacheFailed(error));
         if (this.privateCacheModified) this.privateCacheChanged();
         this.pendingBundle = this.files.hasPendingBundle;
@@ -171,41 +169,39 @@ export class ProtectedConfigSession {
     }
     observeSharedChange(): void { if (this.loaded && !this.closed) this.sharedChanges.observe(`${this.files.root}/data.json`); }
 
-    private scheduleSharedCheck(): void {
-        if (this.closed || !this.loaded) return;
-        if (this.sharedTimer !== undefined) window.clearTimeout(this.sharedTimer);
-        // 同步工具按文件逐个落盘；等这一批写完再读取整份配置。
-        // Sync tools write a revision file by file; let the batch settle before comparing.
-        this.sharedTimer = window.setTimeout(() => {
-            this.sharedTimer = undefined;
-            void this.refreshShared().catch(error => {
-                if (this.manager.settings?.DEBUG) console.error('[BPM] Following the shared configuration failed', error);
-            });
-        }, 300);
-    }
-
     /**
-     * 读取共享配置并统一处理：本机无编辑时自动采用最新版本，有编辑时转为可直接解决的冲突。
-     * One entry for file events, opening the manager/settings and manual refresh.
+     * 显式读取共享配置；文件事件仅保留只读提醒。
+     * Explicit reads may adopt configuration; file events only update advisory counters.
      */
-    async refreshShared(): Promise<'same' | 'adopted' | 'conflict'> {
-        if (this.closed || !this.loaded || this.manager.isSavingSettings) return 'same';
+    async refreshShared(options: { openConflict?: boolean } = {}): Promise<'same' | 'adopted' | 'conflict' | 'incomplete' | 'busy'> {
+        if (this.closed || !this.loaded || this.manager.isSavingSettings || this.hasPendingUserAction) return 'busy';
+        const epoch = this.editEpoch, before = this.fingerprint(this.current());
+        const current = () => !this.closed && !this.manager.isSavingSettings && !this.hasPendingUserAction
+            && this.editEpoch === epoch && this.fingerprint(this.current()) === before;
         let disk: ConfigSnapshot;
         try { disk = await this.files.readShared(); }
         catch (error) {
-            // 分文件同步尚未到齐时保持现状，后续文件事件会再次检查。
-            // Keep the current state until a partially delivered revision is complete.
-            if (error instanceof IncompleteConfigBundle) return 'same';
+            if (!current()) return 'busy';
+            // 分文件同步尚未到齐时保持现状，等待用户再次检查。
+            // Keep the current state until the user retries a partially delivered revision.
+            if (error instanceof IncompleteConfigBundle) { this.pendingBundle = true; return 'incomplete'; }
             throw error;
         }
-        const outcome = await this.queue(() => this.protection.observeShared(disk, this.current()));
-        if (this.closed) return 'same';
-        if (outcome === 'conflict') this.manager.openConfigConflict();
-        else if (outcome === 'adopted') {
-            this.observed = this.fingerprint(this.protection.current.value);
-            this.manager.onSharedConfigAdopted();
-        }
-        return outcome;
+        return this.queue(async () => {
+            if (!current()) return 'busy';
+            const outcome = await this.protection.observeShared(disk, this.current(), current, () => {
+                // 在最终缓存提交的同一同步段应用，避免 Promise 让出后覆盖新编辑。
+                // Apply with the final cache commit, before yielding to a newer edit.
+                this.observed = this.fingerprint(this.protection.current.value);
+                this.manager.onSharedConfigAdopted();
+            });
+            if (outcome === 'busy' || this.closed || outcome !== 'adopted' && !current()) return 'busy';
+            this.pendingBundle = false;
+            if (outcome === 'conflict' || this.protection.paused) {
+                if (options.openConflict !== false) this.manager.openConfigConflict();
+            }
+            return this.protection.paused ? 'conflict' : outcome;
+        });
     }
     begin(): void { this.protection.begin(this.current()); }
     end(): void { this.protection.end(); }
@@ -340,9 +336,10 @@ export class ProtectedConfigSession {
         selections.setFiles({ ...baseFiles, ...conflict.localFiles }, incomingFiles);
         return selections;
     }
-    private async editConflictSelection(edit: (selections: ConfigConflictChoices) => void): Promise<void> {
-        this.noteUserMutation();
+    private async editConflictSelection(edit: (selections: ConfigConflictChoices) => void, expectedId?: string): Promise<void> {
         await this.queue(async () => {
+            if (expectedId !== undefined && this.protection.conflict?.id !== expectedId) throw new Error('The configuration conflict has changed');
+            this.noteUserMutation();
             if (!this.protection.paused && this.protection.conflict) {
                 this.resolvedBaseline = undefined;
                 await this.protection.cancelChoice(this.current());
@@ -354,6 +351,9 @@ export class ProtectedConfigSession {
         });
     }
     async toggleConflictItem(item: ConflictItem): Promise<void> { await this.editConflictSelection(selections => selections.toggleItem(item)); }
+    async selectConflictItem(item: ConflictItem, side: ConflictSide, expectedId?: string): Promise<void> {
+        await this.editConflictSelection(selections => selections.selectItem(item, side), expectedId);
+    }
     async toggleConflictList(ids: readonly string[], presetId?: string): Promise<void> {
         await this.editConflictSelection(selections => selections.toggleList(ids, presetId));
     }
@@ -392,7 +392,6 @@ export class ProtectedConfigSession {
     }
     destroy(): void {
         this.closed = true;
-        if (this.sharedTimer !== undefined) { window.clearTimeout(this.sharedTimer); this.sharedTimer = undefined; }
         this.stopPrivateWatch?.(); this.stopPrivateWatch = undefined;
         this.privateCache.destroy();
         this.sharedChanges.destroy();

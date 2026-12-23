@@ -210,17 +210,12 @@ test('ribbon settings share one category row and select together', async () => {
     f.modal.close();
 });
 
-test('nested differences keep the expandable detail list', async () => {
+test('nested conflicts direct users to BPM controls without showing settings snapshots', async () => {
     const f = fixture({ FEATURES: { appearance: true } }, { FEATURES: { appearance: false } });
     await settle();
     const host = f.modal.contentEl;
-    const toggle = descendants(host).find(el => el.classes.has('bpm-config-conflict__diff-toggle'));
-    assert.ok(toggle, 'nested differences expose the detail toggle');
-    const details = descendants(host).filter(el => el.classes.has('bpm-config-conflict__differences'));
-    assert.ok(details.length > 0);
-    assert.equal(host.classes.has('show-differences'), false);
-    toggle.click();
-    assert.equal(host.classes.has('show-differences'), true);
-    assert.ok(toggle.textContent.includes('Hide differences'));
+    assert.match(host.textContent, /Return to a highlighted area/);
+    assert.doesNotMatch(host.textContent, /FEATURES|appearance|true|false/);
+    assert.equal(descendants(host).some(el => el.classes.has('bpm-config-conflict__diff-toggle')), false);
     f.modal.close();
 });

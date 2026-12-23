@@ -1,3 +1,4 @@
+import { bindConflictPreview, conflictRow } from '../conflict-row';
 import BaseSetting from "../base-setting";
 import { Notice, setIcon, Setting } from "obsidian";
 
@@ -83,7 +84,7 @@ export default class ManagerDelay extends BaseSetting {
 
         const list = page.createDiv('manager-setting-delay__list manager-taxonomy-setting__list');
         this.manager.settings.DELAYS.forEach((delay, index) => {
-            const item = new Setting(list)
+            const item = conflictRow(new Setting(list), ['DELAYS', `@${delay.id}`])
             const usageCount = this.getDelayUsageCount(delay.id);
             item.settingEl.addClass('manager-setting-delay__item')
             item.settingEl.addClass('manager-taxonomy-setting__row');
@@ -96,6 +97,18 @@ export default class ManagerDelay extends BaseSetting {
             titleRow.createSpan({ cls: 'manager-setting-delay__preview manager-taxonomy-setting__preview', text: `${delay.time}s` });
             titleRow.createSpan({ cls: 'manager-setting-delay__name', text: delay.name || delay.id });
             titleRow.createSpan({ cls: 'manager-setting-delay__id manager-taxonomy-setting__id', text: delay.id });
+            const showDelay = (value: unknown): void => {
+                if (!value || typeof value !== 'object') return;
+                const name: unknown = Reflect.get(value, 'name');
+                const time: unknown = Reflect.get(value, 'time');
+                const range = item.controlEl.querySelector<HTMLInputElement>('input[type=range]');
+                const text = item.controlEl.querySelector<HTMLInputElement>('input[type=text]');
+                if (typeof time === 'number' && range) range.value = `${time}`;
+                if (typeof name === 'string' && text) text.value = name;
+                if (typeof time === 'number') titleRow.querySelector('.manager-setting-delay__preview')?.setText(`${time}s`);
+                if (typeof name === 'string') titleRow.querySelector('.manager-setting-delay__name')?.setText(name || delay.id);
+            };
+            bindConflictPreview(item.settingEl, showDelay, () => showDelay(delay));
             const meta = item.descEl.createDiv('manager-setting-delay__meta manager-taxonomy-setting__meta');
             meta.createSpan({ text: t('设置_分类_插件使用数量', { count: usageCount }) });
             meta.createSpan({ text: `#${index + 1}` });

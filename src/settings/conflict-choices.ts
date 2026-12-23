@@ -1,9 +1,12 @@
 import { ConfigRecord } from './config-revision';
-import { configurationContent, ConflictSection, ConflictSide, conflictSections, resolveConfiguration } from './conflict-model';
+import type { ConfigDifference } from './conflict-model';
+import { configurationContent, configurationDifferences, ConflictSection, ConflictSide, conflictSections, resolveConfiguration } from './conflict-model';
 import { settingsFingerprint } from './session-store';
 
-export interface ConflictItem { kind: 'plugin' | 'preset' | 'field'; id: string; presetId?: string; }
-interface ItemBinding { section: string; presetId?: string; pluginId?: string; field?: string; }
+export type ConflictItem =
+    | { kind: 'plugin' | 'preset' | 'field'; id: string; presetId?: string }
+    | { kind: 'path'; id: string; path: readonly string[] };
+interface ItemBinding { section: string; presetId?: string; pluginId?: string; field?: string; path?: readonly string[]; }
 const record = (value: unknown): value is ConfigRecord => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const same = (a: unknown, b: unknown): boolean => settingsFingerprint(a) === settingsFingerprint(b);
@@ -75,10 +78,52 @@ export function configItemChangeIndex(current: ConfigRecord, base: ConfigRecord)
     return { fields, plugins, presets, presetPlugins };
 }
 export function configItemChanged(index: ConfigItemChangeIndex, target: ConflictItem): boolean {
+    if (target.kind === 'path') return target.id === 'settings' && target.path.length === 1 && index.fields.has(target.path[0]);
     if (target.kind === 'preset') return index.presets.has(target.id);
     if (target.kind === 'field') return index.fields.has(target.id);
     return index.plugins.has(target.id)
         || Boolean(target.presetId && index.presetPlugins.has(presetPluginKey(target.presetId, target.id)));
+}
+// Array rows use stable identities: a reorder must never attach a choice to another row.
+function arrayRow(list: unknown[], segment: string): number {
+    if (!segment.startsWith('@')) return -1;
+    const id = segment.slice(1);
+    return list.findIndex(value => record(value) && (value.bpmUniqueId ?? value.id) === id);
+}
+function pathMember(value: unknown, segment: string): unknown {
+    if (Array.isArray(value)) return value[arrayRow(value, segment)];
+    return record(value) && Object.prototype.hasOwnProperty.call(value, segment) ? value[segment] : undefined;
+}
+function readPath(value: unknown, path: readonly string[]): unknown {
+    return path.reduce<unknown>(pathMember, value);
+}
+function copyPath(target: unknown, source: unknown, [key, ...rest]: readonly string[]): unknown {
+    if (key === undefined) return source === undefined ? undefined : clone(source);
+    const selected = copyPath(pathMember(target, key), pathMember(source, key), rest);
+    if (Array.isArray(target) || Array.isArray(source)) {
+        if (!key.startsWith('@')) return target;
+        const list = Array.isArray(target) ? target : [];
+        const index = arrayRow(list, key);
+        if (index >= 0) {
+            if (selected === undefined) list.splice(index, 1);
+            else list[index] = selected;
+        } else if (selected !== undefined) list.push(selected);
+        return list;
+    }
+    if (target === undefined && selected === undefined) return undefined;
+    const result = record(target) ? target : {};
+    if (selected === undefined) delete result[key];
+    else Object.defineProperty(result, key, { value: selected, enumerable: true, writable: true, configurable: true });
+    return result;
+}
+function hasPathPrefix(path: readonly string[], prefix: readonly string[]): boolean {
+    return prefix.length <= path.length && prefix.every((key, index) => key === path[index]);
+}
+function bindingPath(binding: ItemBinding): readonly string[] {
+    if (binding.path) return binding.path;
+    if (binding.field) return [binding.field];
+    if (binding.pluginId) return binding.presetId ? ['plugins', binding.pluginId] : ['Plugins', `@${binding.pluginId}`];
+    return [];
 }
 const keyOf = (binding: ItemBinding): string => settingsFingerprint(binding);
 
@@ -137,7 +182,12 @@ export class ConfigConflictChoices {
         const key = settingsFingerprint(target), cached = this.bindings.get(key);
         if (cached) return cached;
         const found: ItemBinding[] = [];
-        if (target.kind === 'preset') {
+        if (target.kind === 'path') {
+            const section = this.sections.find(item => item.id === target.id);
+            if (section && section.kind !== 'file' && target.path.length
+                && section.differences.some(diff => diff.path.length && (hasPathPrefix(diff.path, target.path) || hasPathPrefix(target.path, diff.path)))
+                && this.itemDifferences(target).length) found.push({ section: target.id, path: target.path });
+        } else if (target.kind === 'preset') {
             const section = this.sections.find(item => item.kind === 'preset' && item.presetId === target.id);
             if (section) found.push({ section: section.id });
         } else if (target.kind === 'field') {
@@ -157,15 +207,40 @@ export class ConfigConflictChoices {
     }
     itemSide(target: ConflictItem): ConflictSide | 'mixed' | undefined {
         const bindings = this.itemBindings(target);
-        const sides = new Set(bindings.map(binding => this.overrides.get(keyOf(binding))?.side ?? this.choices.get(binding.section) ?? 'local'));
+        const sides = new Set(bindings.flatMap(binding => this.bindingSides(binding)));
         return sides.size > 1 ? 'mixed' : sides.values().next().value;
+    }
+    private bindingSides(binding: ItemBinding): ConflictSide[] {
+        const path = bindingPath(binding);
+        const direct = this.overrides.get(keyOf(binding))?.side;
+        const base = this.choices.get(binding.section) ?? 'local';
+        let parent: { side: ConflictSide; depth: number } | undefined;
+        const children: ConflictSide[] = [];
+        for (const item of this.overrides.values()) {
+            if (item.binding.section !== binding.section) continue;
+            const other = bindingPath(item.binding);
+            if (hasPathPrefix(path, other) && other.length >= (parent?.depth ?? 0)) {
+                parent = { side: item.side, depth: other.length };
+            } else if (hasPathPrefix(other, path)) children.push(item.side);
+        }
+        return [direct ?? parent?.side ?? base, ...children];
     }
     /** 直接选择某个条目的来源；Directly choose a source for one item (field, plugin or preset). */
     selectItem(target: ConflictItem, side: ConflictSide): void {
         const bindings = this.itemBindings(target);
         if (!bindings.length) throw new Error('This item has no configuration conflict');
         if (target.kind === 'preset') { this.selectSection(bindings[0].section, side); return; }
-        for (const binding of bindings) this.overrides.set(keyOf(binding), { binding, side });
+        for (const binding of bindings) {
+            for (const [key, item] of this.overrides) {
+                // 选择父级时清掉更细的子项；选择子项时保留父级，让同级条目继续沿用父级选择。
+                // A parent choice clears finer overrides; a finer choice keeps its parent for siblings.
+                if (item.binding.section === binding.section
+                    && hasPathPrefix(bindingPath(item.binding), bindingPath(binding))) {
+                    this.overrides.delete(key);
+                }
+            }
+            this.overrides.set(keyOf(binding), { binding, side });
+        }
         this.cached = undefined;
     }
     toggleItem(target: ConflictItem): void {
@@ -177,8 +252,9 @@ export class ConfigConflictChoices {
     }
     toggleList(ids: readonly string[], presetId?: string): void {
         const side = this.listSide(ids, presetId) === 'incoming' ? 'local' : 'incoming';
-        for (const id of ids) for (const binding of this.itemBindings({ kind: 'plugin', id, presetId })) {
-            this.overrides.set(keyOf(binding), { binding, side });
+        for (const id of ids) {
+            const target: ConflictItem = { kind: 'plugin', id, presetId };
+            if (this.itemBindings(target).length) this.selectItem(target, side);
         }
         this.cached = undefined;
     }
@@ -188,12 +264,17 @@ export class ConfigConflictChoices {
         // 先应用整类设置，再应用条目/预设选择，保证更细粒度的选择不被整类覆盖。
         // Apply whole-category choices first, then item/preset choices, so finer choices win.
         const overrides = [...this.overrides.values()].sort((left, right) =>
-            Number(Boolean(right.binding.field)) - Number(Boolean(left.binding.field)));
+            bindingPath(left.binding).length - bindingPath(right.binding).length);
         for (const { binding, side } of overrides) {
             const source = side === 'incoming' ? this.incoming : this.local;
             if (binding.field) {
                 if (binding.field in source) result.value[binding.field] = clone(source[binding.field]);
                 else delete result.value[binding.field];
+            } else if (binding.path) {
+                const presetId = this.sections.find(section => section.id === binding.section)?.presetId;
+                const into = presetId ? findPreset(result.value, presetId)?.value : result.value;
+                const from = presetId ? findPreset(source, presetId)?.value : source;
+                if (into && from) copyPath(into, from, binding.path);
             } else if (binding.pluginId && binding.presetId) {
                 const target = findPreset(result.value, binding.presetId)?.value;
                 if (!target || !record(target.plugins)) continue;
@@ -215,12 +296,36 @@ export class ConfigConflictChoices {
         this.cached = result;
         return result;
     }
+    itemDifferences(target: ConflictItem): ConfigDifference[] {
+        if (target.kind === 'path') {
+            const section = this.sections.find(item => item.id === target.id);
+            if (!section) return [];
+            return configurationDifferences(readPath(section.local, target.path), readPath(section.incoming, target.path), [...target.path]);
+        }
+        if (target.kind === 'preset') return this.sections.find(section => section.presetId === target.id)?.differences ?? [];
+        if (target.kind === 'field') return this.sections.find(section => section.id === 'settings')?.differences
+            .filter(diff => diff.path[0] === target.id) ?? [];
+        const shared = configurationDifferences(userPlugin(this.local, target.id), userPlugin(this.incoming, target.id));
+        if (!target.presetId) return shared;
+        const scoped = configurationDifferences(presetPlugin(this.local, target.presetId, target.id),
+            presetPlugin(this.incoming, target.presetId, target.id));
+        // Distinguish shared card metadata from this preset's switch and delay.
+        return [...scoped, ...shared.filter(diff => !scoped.some(item => same(item, diff))).map(diff =>
+            scoped.some(item => same(item.path, diff.path)) ? { ...diff, path: ['Plugins', ...diff.path] } : diff)];
+    }
     itemValue(target: ConflictItem): unknown {
         const value = this.resolved().value;
         if (target.kind === 'preset') return findPreset(value, target.id)?.value;
         if (target.kind === 'field') return value[target.id];
+        if (target.kind === 'path') {
+            const presetId = this.sections.find(section => section.id === target.id)?.presetId;
+            return readPath(presetId ? findPreset(value, presetId)?.value : value, target.path);
+        }
         const plugin = pluginList(value).find(item => item.id === target.id);
         const state = target.presetId ? presetPlugin(value, target.presetId, target.id) : undefined;
+        // 两侧都没有该插件时返回 undefined，让条目显示“此版本无此条目”，而不是空对象。
+        // Return undefined when neither side has the plugin so the row can show its absent state.
+        if (!plugin && !record(state)) return undefined;
         return clone({ ...(plugin ?? {}), ...(record(state) ? state : {}) });
     }
     result(): { value: ConfigRecord; files: Record<string, string | null> } {

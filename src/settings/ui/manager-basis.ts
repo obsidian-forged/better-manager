@@ -1,3 +1,4 @@
+import { bindConflictPreview, conflictRow, markConflictPath } from '../conflict-row';
 import { FEATURE_IDS, TOOL_IDS, ONE_CLICK_ACTION_IDS, featureEnabled, toolAvailable, toolEnabled } from '../../features';
 import BaseSetting from "../base-setting";
 import { ButtonComponent, DropdownComponent, Notice, Setting, ToggleComponent, TextComponent, setIcon } from "obsidian";
@@ -34,10 +35,23 @@ export default class ManagerBasis extends BaseSetting {
         featureBar.setAttribute('role', 'group');
         featureBar.setAttribute('aria-label', t0('功能开关_模块'));
         for (const id of FEATURE_IDS) {
-            const button = featureBar.createEl('button', { cls: 'manager-personalize__feature' });
+            const row = featureBar.createDiv('bpm-personalize-conflict-row');
+            markConflictPath(row, ['FEATURES', id]);
+            const button = row.createEl('button', { cls: 'manager-personalize__feature' });
             button.type = 'button';
             button.setAttribute('aria-pressed', `${featureEnabled(this.settings, id)}`);
             button.toggleClass('is-active', featureEnabled(this.settings, id));
+            const showFeature = (active: boolean): void => {
+                button.toggleClass('is-active', active);
+                button.setAttribute('aria-pressed', `${active}`);
+            };
+            bindConflictPreview(row, value => {
+                showFeature(typeof value === 'boolean' ? value : true);
+                button.inert = true;
+            }, () => {
+                showFeature(featureEnabled(this.settings, id));
+                button.inert = false;
+            });
             setIcon(button.createSpan('manager-personalize__icon'), FEATURE_ICONS[id] || 'blocks');
             button.createSpan({ cls: 'manager-personalize__label', text: t0('功能开关_' + id) });
             button.addEventListener('click', () => {
@@ -62,11 +76,24 @@ export default class ManagerBasis extends BaseSetting {
         const toolsWrap = personalizeEl.createDiv('manager-personalize__tools');
         const toolsSetting = new Setting(toolsWrap).setClass('manager-personalize__actions').setClass('mod-action').setName('');
         for (const id of TOOL_IDS.filter(id => toolAvailable(id) && !ONE_CLICK_ACTION_IDS.some(action => action === id))) {
-            const button = toolsSetting.controlEl.createEl('button', { cls: 'manager-personalize__tool clickable-icon' });
+            const row = toolsSetting.controlEl.createDiv('bpm-personalize-conflict-row');
+            markConflictPath(row, ['TOOLS', id]);
+            const button = row.createEl('button', { cls: 'manager-personalize__tool clickable-icon' });
             button.type = 'button';
             button.setAttribute('aria-label', t0('功能开关_' + id));
             button.toggleClass('is-active', toolEnabled(this.settings, id));
             button.setAttribute('aria-pressed', `${toolEnabled(this.settings, id)}`);
+            const showTool = (active: boolean): void => {
+                button.toggleClass('is-active', active);
+                button.setAttribute('aria-pressed', `${active}`);
+            };
+            bindConflictPreview(row, value => {
+                showTool(typeof value === 'boolean' ? value : toolEnabled(this.settings, id));
+                button.inert = true;
+            }, () => {
+                showTool(toolEnabled(this.settings, id));
+                button.inert = false;
+            });
             setIcon(button, TOOL_ICONS[id] || 'puzzle');
             if (id === 'catalog') {
                 button.addClass('manager-personalize__tool--preview');
@@ -84,7 +111,7 @@ export default class ManagerBasis extends BaseSetting {
 
         heading('功能开关_oneClick');
         for (const id of ONE_CLICK_ACTION_IDS) {
-            new Setting(this.containerEl).setName(t0('功能开关_' + id))
+            conflictRow(new Setting(this.containerEl), ['TOOLS', id]).setName(t0('功能开关_' + id))
                 .addToggle(toggle => toggle.setValue(toolEnabled(this.settings, id)).onChange(this.action(async value => {
                     this.settings.TOOLS = { ...this.settings.TOOLS, [id]: value };
                     await this.manager.saveSettings();
@@ -103,7 +130,7 @@ export default class ManagerBasis extends BaseSetting {
                 button.onClick(() => this.manager.onDemand?.openSettings());
             });
 
-        new Setting(this.containerEl)
+        conflictRow(new Setting(this.containerEl), ['AUTO_KEEP_NEWEST_CONFIG'])
             .setName(protectionText(this.manager, 'newestPolicyName'))
             .setDesc(protectionText(this.manager, 'newestPolicyDesc'))
             .addToggle(toggle => toggle.setValue(this.settings.AUTO_KEEP_NEWEST_CONFIG).onChange(this.action(async value => {
@@ -114,7 +141,7 @@ export default class ManagerBasis extends BaseSetting {
             .addButton(button => button.setButtonText(protectionText(this.manager, 'syncGuideOpen'))
                 .onClick(() => this.manager.showSyncSetupGuide()));
 
-        const languageBar = new Setting(this.containerEl)
+        const languageBar = conflictRow(new Setting(this.containerEl), ['LANGUAGE'])
             .setName(this.manager.translator.t("设置_基础设置_语言_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_语言_描述"));
         const languageDropdown = new DropdownComponent(languageBar.controlEl);
@@ -134,7 +161,7 @@ export default class ManagerBasis extends BaseSetting {
 
         const syncText = (key: Parameters<typeof protectionText>[1]) => protectionText(this.manager, key);
         const syncTags = [syncText('realtimeSyncTag'), syncText('compatibilityTag')];
-        addSettingTags(new Setting(this.containerEl)
+        addSettingTags(conflictRow(new Setting(this.containerEl), ['MANUAL_CONFIG_SAVE'])
             .setName(syncText('manualSaveName')).setDesc(syncText('manualSaveDescription')), syncTags)
             .addToggle(toggle => toggle.setValue(this.settings.MANUAL_CONFIG_SAVE !== false).onChange(this.action(async value => {
                 this.settings.MANUAL_CONFIG_SAVE = value;
@@ -179,14 +206,14 @@ export default class ManagerBasis extends BaseSetting {
                     this.settingTab.renderSettings();
                 }));
             });
-        addSettingTags(new Setting(this.containerEl)
+        addSettingTags(conflictRow(new Setting(this.containerEl), ['SYNC_CHANGE_WARNINGS'])
             .setName(syncText('changeWarningsName')).setDesc(syncText('changeWarningsDescription')), syncTags)
             .addToggle(toggle => toggle.setValue(this.settings.SYNC_CHANGE_WARNINGS !== false).onChange(this.action(async value => {
                 this.settings.SYNC_CHANGE_WARNINGS = value;
                 await this.manager.saveSettings({ captureDevice: false });
             })));
 
-        const persistenceBar = new Setting(this.containerEl)
+        const persistenceBar = conflictRow(new Setting(this.containerEl), ['PERSISTENCE'])
             .setName(this.manager.translator.t("设置_基础设置_筛选持久化_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_筛选持久化_描述"));
         const persistenceToggle = new ToggleComponent(persistenceBar.controlEl);
@@ -203,7 +230,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.manager.saveSettings();
         });
 
-        const recentInstallBar = new Setting(this.containerEl)
+        const recentInstallBar = conflictRow(new Setting(this.containerEl), ['RECENT_INSTALL_DAYS'])
             .setName(this.manager.translator.t("设置_基础设置_最近安装_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_最近安装_描述"));
         recentInstallBar.addText(text => {
@@ -225,7 +252,7 @@ export default class ManagerBasis extends BaseSetting {
 
         heading("设置_基础设置_分组_启动接管");
 
-        const DelayBar = new Setting(this.containerEl)
+        const DelayBar = conflictRow(new Setting(this.containerEl), ['DELAY'])
             .setName(this.manager.translator.t("设置_基础设置_延时启动_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_延时启动_描述"));
         const DelayToggle = new ToggleComponent(DelayBar.controlEl);
@@ -244,7 +271,7 @@ export default class ManagerBasis extends BaseSetting {
             this.render();
         });
 
-        const waitMessageBar = new Setting(this.containerEl)
+        const waitMessageBar = conflictRow(new Setting(this.containerEl), ['DELAY_WAIT_MESSAGE'])
             .setName(this.manager.translator.t("设置_基础设置_等待提示_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_等待提示_描述"));
         const waitMessageToggle = new ToggleComponent(waitMessageBar.controlEl);
@@ -257,7 +284,7 @@ export default class ManagerBasis extends BaseSetting {
             this.settingTab.basisDisplay();
         });
 
-        const waitMessageTextBar = new Setting(this.containerEl)
+        const waitMessageTextBar = conflictRow(new Setting(this.containerEl), ['DELAY_WAIT_MESSAGE_TEXT'])
             .setName(this.manager.translator.t("设置_基础设置_等待提示信息_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_等待提示信息_描述"));
         waitMessageTextBar.addText(text => text
@@ -269,7 +296,7 @@ export default class ManagerBasis extends BaseSetting {
                 void this.manager.saveSettings();
             }));
 
-        const waitMessageExtraBar = new Setting(this.containerEl)
+        const waitMessageExtraBar = conflictRow(new Setting(this.containerEl), ['DELAY_WAIT_MESSAGE_EXTRA_SECONDS'])
             .setName(this.manager.translator.t("设置_基础设置_等待提示额外_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_等待提示额外_描述"));
         waitMessageExtraBar.addText(text => {
@@ -285,7 +312,7 @@ export default class ManagerBasis extends BaseSetting {
             text.inputEl.step = "1";
         });
 
-        const autoTakeoverBar = new Setting(this.containerEl)
+        const autoTakeoverBar = conflictRow(new Setting(this.containerEl), ['AUTO_TAKEOVER'])
             .setName(this.manager.translator.t("设置_基础设置_自动接管_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_自动接管_描述"));
         const autoTakeoverToggle = new ToggleComponent(autoTakeoverBar.controlEl);
@@ -299,12 +326,12 @@ export default class ManagerBasis extends BaseSetting {
 
         heading("设置_基础设置_分组_更新来源");
         if (this.manager.history.available) {
-            addSettingTags(new Setting(this.containerEl).setClass('bpm-rollback-opt-in').setName(t0('回退_开启')).setDesc(t0('回退_开启说明')), ['Preview'])
+            addSettingTags(conflictRow(new Setting(this.containerEl), ['PLUGIN_ROLLBACK_ENABLED']).setClass('bpm-rollback-opt-in').setName(t0('回退_开启')).setDesc(t0('回退_开启说明')), ['Preview'])
                 .addToggle(toggle => toggle.setValue(this.settings.PLUGIN_ROLLBACK_ENABLED === true).onChange(value => {
                     this.settings.PLUGIN_ROLLBACK_ENABLED = value; void this.manager.saveSettings();
                 }))
                 .addButton(button => button.setButtonText(t0('回退_标题')).onClick(() => { void this.manager.openPluginHistory(); }));
-            new Setting(this.containerEl).setName(t0('回退_保留数量')).setDesc(t0('回退_保留说明')).addText(text => {
+            conflictRow(new Setting(this.containerEl), ['PLUGIN_ROLLBACK_LIMIT']).setName(t0('回退_保留数量')).setDesc(t0('回退_保留说明')).addText(text => {
                 text.setValue(`${this.settings.PLUGIN_ROLLBACK_LIMIT || 10}`).onChange(value => {
                     const parsed = Number(value);
                     if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) return;
@@ -318,7 +345,7 @@ export default class ManagerBasis extends BaseSetting {
         new Setting(this.containerEl).setName(t0('批量更新_标题')).setDesc(t0('批量更新_说明'))
             .addButton(button => button.setButtonText(t0('批量更新_预览按钮')).onClick(() => { void this.manager.openBatchUpdates(); }));
 
-        const startupCheckBar = new Setting(this.containerEl)
+        const startupCheckBar = conflictRow(new Setting(this.containerEl), ['STARTUP_CHECK_UPDATES'])
             .setName(this.manager.translator.t("设置_基础设置_启动检查更新_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_启动检查更新_描述"));
         const startupCheckToggle = new ToggleComponent(startupCheckBar.controlEl);
@@ -328,7 +355,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.manager.saveSettings();
         });
 
-        const sourceStartupCheckBar = new Setting(this.containerEl)
+        const sourceStartupCheckBar = conflictRow(new Setting(this.containerEl), ['SOURCE_STARTUP_CHECK_UPDATES'])
             .setName(this.manager.translator.t("设置_基础设置_来源启动检查更新_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_来源启动检查更新_描述"));
         const sourceStartupCheckToggle = new ToggleComponent(sourceStartupCheckBar.controlEl);
@@ -338,7 +365,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.manager.saveSettings();
         });
 
-        const sourceAutoUpdateBar = new Setting(this.containerEl)
+        const sourceAutoUpdateBar = conflictRow(new Setting(this.containerEl), ['SOURCE_AUTO_UPDATE'])
             .setName(this.manager.translator.t("设置_基础设置_来源自动更新_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_来源自动更新_描述"));
         const sourceAutoUpdateToggle = new ToggleComponent(sourceAutoUpdateBar.controlEl);
@@ -348,7 +375,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.manager.saveSettings();
         });
 
-        const officialSourceBar = new Setting(this.containerEl)
+        const officialSourceBar = conflictRow(new Setting(this.containerEl), ['PLUGIN_UPDATE_OFFICIAL_SOURCE'])
             .setName(this.manager.translator.t("设置_基础设置_官方插件源_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_官方插件源_描述"));
         const officialSource = new DropdownComponent(officialSourceBar.controlEl);
@@ -362,7 +389,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.manager.saveSettings();
         });
 
-        const unofficialSourceBar = new Setting(this.containerEl)
+        const unofficialSourceBar = conflictRow(new Setting(this.containerEl), ['PLUGIN_UPDATE_UNOFFICIAL_SOURCE'])
             .setName(this.manager.translator.t("设置_基础设置_非官方插件源_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_非官方插件源_描述"));
         const unofficialSource = new DropdownComponent(unofficialSourceBar.controlEl);
@@ -377,7 +404,7 @@ export default class ManagerBasis extends BaseSetting {
         });
 
         let tokenBar: Setting | null = null;
-        const githubProxyBar = new Setting(this.containerEl)
+        const githubProxyBar = conflictRow(new Setting(this.containerEl), ['GITHUB_PROXY'])
             .setName(this.manager.translator.t("设置_基础设置_GITHUB_PROXY_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_GITHUB_PROXY_描述"));
         const githubProxyInput = new TextComponent(githubProxyBar.controlEl);
@@ -446,7 +473,7 @@ export default class ManagerBasis extends BaseSetting {
 
         heading("设置_基础设置_分组_界面展示");
 
-        const hideBpmTagBar = new Setting(this.containerEl)
+        const hideBpmTagBar = conflictRow(new Setting(this.containerEl), ['HIDE_BPM_TAG'])
             .setName(this.manager.translator.t("设置_基础设置_隐藏BPM标签_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_隐藏BPM标签_描述"));
         const hideBpmTagToggle = new ToggleComponent(hideBpmTagBar.controlEl);
@@ -457,7 +484,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.manager.managerModal?.reloadShowData();
         });
 
-        const ribbonManagerBar = new Setting(this.containerEl)
+        const ribbonManagerBar = conflictRow(new Setting(this.containerEl), ['RIBBON_MANAGER_ENABLED'])
             .setName(this.manager.translator.t("设置_基础设置_边栏编排_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_边栏编排_描述"));
         const ribbonManagerToggle = new ToggleComponent(ribbonManagerBar.controlEl);
@@ -470,7 +497,7 @@ export default class ManagerBasis extends BaseSetting {
 
         heading("设置_基础设置_分组_命令");
 
-        const CommandItemBar = new Setting(this.containerEl)
+        const CommandItemBar = conflictRow(new Setting(this.containerEl), ['COMMAND_ITEM'])
             .setName(this.manager.translator.t("设置_基础设置_单独命令_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_单独命令_描述"));
         const CommandItemToggle = new ToggleComponent(CommandItemBar.controlEl);
@@ -481,7 +508,7 @@ export default class ManagerBasis extends BaseSetting {
             Commands(this.app, this.manager);
         });
 
-        const CommandGroupBar = new Setting(this.containerEl)
+        const CommandGroupBar = conflictRow(new Setting(this.containerEl), ['COMMAND_GROUP'])
             .setName(this.manager.translator.t("设置_基础设置_分组命令_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_分组命令_描述"));
         const CommandGroupToggle = new ToggleComponent(CommandGroupBar.controlEl);
@@ -492,7 +519,7 @@ export default class ManagerBasis extends BaseSetting {
             Commands(this.app, this.manager);
         });
 
-        const CommandTagBar = new Setting(this.containerEl)
+        const CommandTagBar = conflictRow(new Setting(this.containerEl), ['COMMAND_TAG'])
             .setName(this.manager.translator.t("command_setting_tag_title"))
             .setDesc(this.manager.translator.t("command_setting_tag_desc"));
         const CommandTagToggle = new ToggleComponent(CommandTagBar.controlEl);
@@ -503,7 +530,7 @@ export default class ManagerBasis extends BaseSetting {
             Commands(this.app, this.manager);
         });
 
-        const CommandProfileBar = new Setting(this.containerEl)
+        const CommandProfileBar = conflictRow(new Setting(this.containerEl), ['COMMAND_PROFILE'])
             .setName(this.manager.translator.t("command_setting_profile_title"))
             .setDesc(this.manager.translator.t("command_setting_profile_desc"));
         const CommandProfileToggle = new ToggleComponent(CommandProfileBar.controlEl);
@@ -516,7 +543,7 @@ export default class ManagerBasis extends BaseSetting {
 
         heading("设置_基础设置_分组_开发网络");
 
-        const debugBar = new Setting(this.containerEl)
+        const debugBar = conflictRow(new Setting(this.containerEl), ['DEBUG'])
             .setName(this.manager.translator.t("设置_基础设置_调试模式_标题"))
             .setDesc(this.manager.translator.t("设置_基础设置_调试模式_描述"));
         const debugToggle = new ToggleComponent(debugBar.controlEl);

@@ -317,3 +317,131 @@ for (const source of ['current', 'saved']) {
         assert.equal((await restarted.load()).RECENT_INSTALL_DAYS, 21);
     });
 }
+
+test('repeated explicit refresh still reports an unresolved conflict', async t => {
+    const f = await fixture(t), remote = normalize(f.local);
+    f.manager.settings.RECENT_INSTALL_DAYS = 21;
+    await f.current.save(f.manager.settings);
+    remote.RECENT_INSTALL_DAYS = 14;
+    await f.incoming(remote);
+    f.manager.openConfigConflict = () => {};
+    assert.equal(await f.current.refreshShared(), 'conflict');
+    assert.equal(await f.current.refreshShared(), 'conflict');
+    assert.equal(f.current.protection.paused, true);
+    assert.deepEqual(f.sharedWrites(), []);
+});
+
+test('manual refresh identifies an incomplete delivery rather than reporting unchanged', async t => {
+    const f = await fixture(t, { LANGUAGE: 'en' }, { 'data/icons.css': 'old' });
+    await f.incoming(f.local, { 'data/icons.css': 'new' });
+    f.files[`${root}/data/icons.css`] = 'old';
+    assert.equal(await f.current.refreshShared(), 'incomplete');
+    assert.equal(f.current.hasIncompleteBundle, true);
+    assert.deepEqual(f.sharedWrites(), []);
+});
+
+test('a stale direct conflict selection does not mutate the draft or write shared files', async t => {
+    const f = await fixture(t), remote = normalize(f.local);
+    f.manager.settings.RECENT_INSTALL_DAYS = 21;
+    await f.current.save(f.manager.settings);
+    remote.RECENT_INSTALL_DAYS = 14;
+    await f.incoming(remote);
+    f.manager.openConfigConflict = () => {};
+    assert.equal(await f.current.refreshShared(), 'conflict');
+    const epoch = f.current.mutationEpoch;
+    const before = JSON.stringify(f.current.protection.conflict);
+    await assert.rejects(f.current.selectConflictItem({ kind: 'field', id: 'RECENT_INSTALL_DAYS' }, 'incoming', 'outdated'), /changed/);
+    assert.equal(f.current.mutationEpoch, epoch);
+    assert.equal(JSON.stringify(f.current.protection.conflict), before);
+    assert.deepEqual(f.sharedWrites(), []);
+});
+
+test('a user edit during delayed head adoption stays in memory and in the queued draft', async t => {
+    const f = await fixture(t), remote = normalize(f.local);
+    remote.RECENT_INSTALL_DAYS = 14;
+    const incoming = await f.incoming(remote);
+    let release, entered;
+    const gate = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    const writeHead = f.current.files.writeHead.bind(f.current.files);
+    f.current.files.writeHead = async value => {
+        await writeHead(value);
+        if (value.id === incoming.id) { entered(); await gate; }
+    };
+    f.manager.onSharedConfigAdopted = () => { throw new Error('overwrote the newer in-memory edit'); };
+    const refresh = f.current.refreshShared();
+    await started;
+    f.manager.settings.RECENT_INSTALL_DAYS = 25;
+    const save = f.current.save(f.manager.settings);
+    release();
+    assert.equal(await refresh, 'busy');
+    await save;
+    assert.equal(f.manager.settings.RECENT_INSTALL_DAYS, 25);
+    assert.equal(f.current.protection.current.id, f.initial.id);
+    assert.equal((await f.current.files.readHead()).id, f.initial.id);
+    assert.equal((await f.current.files.readDraft()).value.RECENT_INSTALL_DAYS, 25);
+    assert.deepEqual(f.sharedWrites(), []);
+});
+
+test('an edit during the refresh read aborts before entering adoption', async t => {
+    const f = await fixture(t), remote = normalize(f.local);
+    remote.RECENT_INSTALL_DAYS = 14;
+    await f.incoming(remote);
+    let release, entered;
+    const gate = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    const read = f.current.files.readShared.bind(f.current.files);
+    f.current.files.readShared = async () => { const value = await read(); entered(); await gate; return value; };
+    f.manager.onSharedConfigAdopted = () => { throw new Error('adopted after a newer edit'); };
+    const refresh = f.current.refreshShared();
+    await started;
+    f.manager.settings.RECENT_INSTALL_DAYS = 25;
+    release();
+    assert.equal(await refresh, 'busy');
+    assert.equal(f.current.protection.current.id, f.initial.id);
+    assert.equal(f.manager.settings.RECENT_INSTALL_DAYS, 25);
+    assert.deepEqual(f.sharedWrites(), []);
+});
+
+test('refresh skips reads during an active user action and can suppress automatic conflict opening', async t => {
+    const f = await fixture(t);
+    const end = f.current.beginUserAction();
+    const read = f.current.files.readShared.bind(f.current.files);
+    f.current.files.readShared = async () => { throw new Error('read during a user action'); };
+    assert.equal(await f.current.refreshShared(), 'busy');
+    end();
+    f.current.files.readShared = read;
+    f.manager.settings.RECENT_INSTALL_DAYS = 25;
+    await f.current.save(f.manager.settings);
+    const remote = normalize(f.local); remote.RECENT_INSTALL_DAYS = 14;
+    await f.incoming(remote);
+    let opened = 0;
+    f.manager.openConfigConflict = () => { opened++; };
+    assert.equal(await f.current.refreshShared({ openConflict: false }), 'conflict');
+    assert.equal(opened, 0);
+    assert.equal(await f.current.refreshShared(), 'conflict');
+    assert.equal(opened, 1);
+    assert.deepEqual(f.sharedWrites(), []);
+});
+
+test('adoption applies atomically before a newer edit queued by the commit notification', async t => {
+    const f = await fixture(t), remote = normalize(f.local);
+    remote.RECENT_INSTALL_DAYS = 14;
+    const incoming = await f.incoming(remote);
+    let applied = 0;
+    f.manager.onSharedConfigAdopted = () => {
+        applied++;
+        f.manager.settings = normalize(f.current.protection.current.value);
+    };
+    f.current.protection.changed = () => {
+        queueMicrotask(() => {
+            f.current.noteUserMutation();
+            f.manager.settings.RECENT_INSTALL_DAYS = 25;
+        });
+    };
+    assert.equal(await f.current.refreshShared(), 'adopted');
+    assert.equal(applied, 1);
+    assert.equal(f.current.protection.current.id, incoming.id);
+    assert.equal(f.manager.settings.RECENT_INSTALL_DAYS, 25);
+    assert.deepEqual(f.sharedWrites(), []);
+});

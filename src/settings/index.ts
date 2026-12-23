@@ -1,9 +1,12 @@
 import { FloatingScrollbars } from '../ui/floating-scrollbars';
 import { SettingsSaveButton } from '../ui/settings-save-button';
 import { ScopeSelect } from '../ui/scope-select';
-import { App, ButtonComponent, ExtraButtonComponent, Notice, PluginSettingTab, requireApiVersion, setIcon, Setting, ToggleComponent } from 'obsidian';
+import { App, ButtonComponent, ExtraButtonComponent, PluginSettingTab, requireApiVersion, setIcon, Setting, ToggleComponent } from 'obsidian';
 import type { SettingDefinitionItem, SettingDefinitionPage } from 'obsidian';
 import { protectionText } from './protection-text';
+import { describeFeatureConflict } from './conflict-marker';
+import { ConfigItemMarkers } from './item-markers';
+import { notifySettingsRefresh } from './refresh-notice';
 import { SettingsSearch, SettingsSearchPage } from './search-view';
 import { SyncNoticeView } from '../ui/sync-notice-view';
 import { syncNativeSettingsPageTitle } from './native-page-title';
@@ -30,6 +33,8 @@ class ManagerSettingTab extends PluginSettingTab {
     private navigation?: ScopeSelect;
     private navigationObserver?: MutationObserver;
     private closeObserver?: MutationObserver;
+    private itemMarkers?: ConfigItemMarkers;
+    private readonly conflictNavigationLabels = new Map<string, string>();
     private nativeContainer?: HTMLElement;
     private readonly restoreFrames = new Map<number, Window>();
     public isVisible = false;
@@ -77,6 +82,7 @@ class ManagerSettingTab extends PluginSettingTab {
         const fragment = (doc.defaultView ?? window).createFragment();
         const summary = (doc.defaultView ?? window).createDiv({ cls: 'manager-setting-navigation__summary' });
         summary.setAttribute('data-bpm-setting-icon', page.icon ?? 'settings-2');
+        summary.setAttribute('data-bpm-setting-page', page.key ?? page.label);
         summary.setText(page.description);
         if (page.disabled) {
             summary.addClass('manager-setting-navigation__summary--disabled');
@@ -131,7 +137,7 @@ class ManagerSettingTab extends PluginSettingTab {
                     const refresh = new ExtraButtonComponent(control);
                     refresh.extraSettingsEl.addClass('manager-setting-refresh__native-trigger');
                     refresh.setIcon('refresh-ccw').setTooltip(this.manager.translator.t('管理器_刷新_标题'));
-                    refresh.onClick(() => { void this.refreshFromNativeList(); });
+                    refresh.onClick(() => { void this.refreshFromNativeList().catch(error => this.manager.devices?.report(error)); });
                 }
                 const existing = control.querySelector<HTMLElement>('.bpm-settings-save');
                 if (this.manager.settings?.MANUAL_CONFIG_SAVE === false) {
@@ -148,6 +154,7 @@ class ManagerSettingTab extends PluginSettingTab {
                 button.onClick(() => { void this.manager.savePendingSettings(); });
                 this.refreshNavigationSave();
             });
+            this.syncConflictNavigation();
         };
         this.navigationObserver = new view.MutationObserver(decorate);
         this.navigationObserver.observe(root, { childList: true, subtree: true });
@@ -167,10 +174,10 @@ class ManagerSettingTab extends PluginSettingTab {
 
     /** 原生分类列表的刷新：重新读取配置并让原生页面重新渲染。 */
     private async refreshFromNativeList(): Promise<void> {
-        await this.manager.refreshFromDisk();
+        const result = await this.manager.refreshFromDisk();
         // 原生声明式设置页在 1.13 才提供 update；旧版本只更新内存并提示。
         if (requireApiVersion('1.13.0')) this.update();
-        new Notice(this.manager.translator.t('管理器_刷新_完成'), 3000);
+        notifySettingsRefresh(this.manager, result);
     }
 
     hide(): void {
@@ -180,6 +187,7 @@ class ManagerSettingTab extends PluginSettingTab {
         this.search?.destroy(); this.search = undefined;
         this.syncNoticeView?.destroy(); this.syncNoticeView = undefined;
         this.settingsSaveButton?.destroy(); this.settingsSaveButton = undefined;
+        this.itemMarkers?.destroy(); this.itemMarkers = undefined;
         this.navigation?.close(); this.navigation = undefined;
         // Switching native settings tabs hides this tab, but does not close its editor session.
         const modal = this.renderRoot.closest('.modal-container');
@@ -203,7 +211,7 @@ class ManagerSettingTab extends PluginSettingTab {
         // 只修饰 BPM 设置页根容器，避免原生灰色面板与黑底割裂；Scope the background fix to BPM settings.
         this.containerEl.addClass('manager-setting__root');
         if (requireApiVersion('1.11.0')) this.icon = 'settings';
-        manager.register(() => { this.clearRestoreFrames(); this.closeObserver?.disconnect(); this.syncNoticeView?.destroy(); this.settingsSaveButton?.destroy(); this.navigation?.close(); this.navigationObserver?.disconnect(); });
+        manager.register(() => { this.clearRestoreFrames(); this.closeObserver?.disconnect(); this.syncNoticeView?.destroy(); this.settingsSaveButton?.destroy(); this.itemMarkers?.destroy(); this.navigation?.close(); this.navigationObserver?.disconnect(); });
     }
 
     display(): void {
@@ -219,21 +227,55 @@ class ManagerSettingTab extends PluginSettingTab {
         this.renderSettings();
         // 打开设置也检查共享文件；没有文件事件时同样能看到其他设备的最新配置。
         // Check the shared file on open; a sync write without a file event still becomes visible.
-        void this.manager.configProtection?.refreshShared().catch(error => this.manager.devices?.report(error));
+        void this.manager.configProtection?.refreshShared({ openConflict: false }).catch(error => this.manager.devices?.report(error));
     }
 
     refreshConfigConflict(): void {
         this.renderRoot.toggleClass('has-config-conflict', Boolean(this.manager.configProtection?.protection.paused));
         this.syncNoticeView?.refresh();
+        this.itemMarkers?.apply();
+        this.syncConflictNavigation();
     }
 
-    refreshSettingsSaveState(): void { this.settingsSaveButton?.refresh(); this.refreshNavigationSave(); }
+    refreshSettingsSaveState(): void { this.settingsSaveButton?.refresh(); this.refreshNavigationSave(); this.itemMarkers?.apply(); }
+
+    /** Navigation points to affected categories without rebuilding their inputs. / 导航指出差异分类，不重建编辑中的控件。 */
+    private syncConflictNavigation(): void {
+        const fields = this.manager.configProtection?.conflictChoices?.sections
+            .filter(section => section.kind === 'settings').flatMap(section => section.differences.map(diff => diff.path[0])) ?? [];
+        const category = (field: string): string => {
+            if (field === 'GROUPS') return '设置_分组设置_前缀';
+            if (field === 'TAGS') return '设置_标签设置_前缀';
+            if (field === 'DELAYS') return '设置_延迟设置_前缀';
+            if (field === 'MAIN_PAGE_ACTION_PLACEMENT') return '设置_主页面功能_前缀';
+            if (['PLUGIN_OVERVIEW_LAYOUT', 'TOOLBAR_LABEL_MODE', 'TOOLBAR_HOVER_LABELS', 'ITEM_STYLE', 'GROUP_STYLE', 'TAG_STYLE', 'CENTER', 'FADE_OUT_DISABLED_PLUGINS'].includes(field)) return '设置_样式设置_前缀';
+            return '设置_基础设置_前缀';
+        };
+        const changed = new Set(fields.filter((field): field is string => typeof field === 'string').map(category));
+        const message = protectionText(this.manager, 'featureDifferences');
+        const describe = (control: HTMLElement, active: boolean) => describeFeatureConflict(control, active, message);
+        this.containerEl.querySelectorAll<HTMLElement>('[data-bpm-setting-page]').forEach(item => {
+            const target = item.closest<HTMLElement>('.setting-item.mod-navigable') ?? item;
+            describe(target, changed.has(item.getAttribute('data-bpm-setting-page') ?? ''));
+        });
+        if (this.nativeContainer && !this.containerEl.contains(this.nativeContainer)) {
+            this.nativeContainer.querySelectorAll<HTMLElement>('[data-bpm-setting-page]').forEach(item =>
+                describe(item, changed.has(item.getAttribute('data-bpm-setting-page') ?? '')));
+        }
+        this.searchPages().forEach((page, index) => {
+            const key = `${index}`;
+            if (this.conflictNavigationLabels.get(key) === page.label) return;
+            this.navigation?.setOptionLabel(key, page.label);
+            this.conflictNavigationLabels.set(key, page.label);
+        });
+        if (this.navigation) describe(this.navigation.trigger, changed.size > 0);
+    }
 
     /** 手动刷新设置：采纳外部配置并重绘当前分类；Manual refresh adopts external settings and redraws. */
     private async refreshFromDisk(): Promise<void> {
-        await this.manager.refreshFromDisk();
+        const result = await this.manager.refreshFromDisk();
         if (this.isVisible || this.nativeContainer) this.renderSettings();
-        new Notice(this.manager.translator.t('管理器_刷新_完成'), 3000);
+        notifySettingsRefresh(this.manager, result);
     }
 
     /** 原生分页列表的保存按钮与顶栏共用状态；Keep the native-list save button in sync with the topbar. */
@@ -299,6 +341,7 @@ class ManagerSettingTab extends PluginSettingTab {
         this.navigation?.close(); this.navigation = undefined;
         this.settingsSaveButton?.destroy();
         this.settingsSaveButton = undefined;
+        this.itemMarkers?.destroy(); this.itemMarkers = undefined;
         containerEl.empty();
         containerEl.addClass('manager-setting__container');
         this.syncNoticeView?.destroy(); this.syncNoticeView = undefined;
@@ -317,7 +360,7 @@ class ManagerSettingTab extends PluginSettingTab {
         });
         const refreshButton = new ButtonComponent(topbar).setIcon('refresh-ccw').setTooltip(this.manager.translator.t('管理器_刷新_标题'));
         refreshButton.buttonEl.addClass('manager-setting-refresh__trigger');
-        refreshButton.onClick(() => { void this.refreshFromDisk(); });
+        refreshButton.onClick(() => { void this.refreshFromDisk().catch(error => this.manager.devices?.report(error)); });
         const searchButton = new ButtonComponent(topbar).setIcon('search').setTooltip(this.manager.translator.t('设置_搜索_标题'));
         searchButton.buttonEl.addClass('manager-setting-search__trigger');
         searchButton.onClick(() => {
@@ -337,6 +380,7 @@ class ManagerSettingTab extends PluginSettingTab {
         this.settingsSaveButton = new SettingsSaveButton(this.manager, topbar);
         this.contentEl = containerEl.createDiv();
         this.contentEl.addClass('manager-setting__content');
+        this.itemMarkers = new ConfigItemMarkers(this.manager, containerEl);
 
         const pages = this.searchPages();
         const activate = (value: string) => {
@@ -344,6 +388,8 @@ class ManagerSettingTab extends PluginSettingTab {
                 this.activeTabIndex = -1;
                 this.contentEl.empty();
                 this.renderOverview(this.contentEl);
+                this.itemMarkers?.apply();
+                this.syncConflictNavigation();
                 return;
             }
             const index = Number(value), page = pages[index];
@@ -351,6 +397,8 @@ class ManagerSettingTab extends PluginSettingTab {
             this.activeTabIndex = index;
             this.contentEl.empty();
             page.render(this.contentEl);
+            this.itemMarkers?.apply();
+            this.syncConflictNavigation();
             syncNativeSettingsPageTitle(this.nativeContainer, page.label, this.app);
         };
         this.activeTabIndex = Math.min(this.activeTabIndex, pages.length - 1);
@@ -359,6 +407,7 @@ class ManagerSettingTab extends PluginSettingTab {
             { value: 'overview', label: this.manager.translator.t('设置_全部分类'), icon: 'layout-grid' },
             ...pages.map((page, index) => ({ value: `${index}`, label: page.label, icon: page.icon })),
         ], activate);
+        this.conflictNavigationLabels.clear();
         this.navigation.field.addClass('manager-setting__page-select');
         activate(initial);
         this.scrollbars = new FloatingScrollbars(containerEl);
@@ -375,6 +424,7 @@ class ManagerSettingTab extends PluginSettingTab {
         this.searchPages().forEach((item, index) => {
             const row = new Setting(list).setName(item.label).setDesc(item.description);
             row.settingEl.addClass('manager-setting__overview-entry');
+            row.settingEl.setAttribute('data-bpm-setting-page', item.key ?? item.label);
             const icon = row.nameEl.createSpan('manager-setting__overview-icon');
             setIcon(icon, item.icon ?? 'settings-2');
             row.nameEl.prepend(icon);
@@ -436,12 +486,18 @@ class ManagerSettingTab extends PluginSettingTab {
         ];
         return pages.map(page => ({ key: page.key, label: this.manager.translator.t(page.key), description: this.manager.translator.t(page.descriptionKey), icon: page.icon, disabled: page.disabled, render: container => new page.view(this, container).render() }));
     }
-    basisDisplay() { this.contentEl.empty(); new ManagerBasis(this).render(); }
-    mainPageDisplay() { this.contentEl.empty(); new ManagerMainPage(this).render(); }
-    styleDisplay() { this.contentEl.empty(); new ManagerStyle(this).render(); }
-    delayDisplay() { this.contentEl.empty(); new ManagerDelay(this).render(); }
-    groupDisplay() { this.contentEl.empty(); new ManagerGroup(this).render(); }
-    tagDisplay() { this.contentEl.empty(); new ManagerTag(this).render(); }
+    private renderCategory(view: new (tab: ManagerSettingTab) => BaseSetting): void {
+        this.contentEl.empty();
+        new view(this).render();
+        this.itemMarkers?.apply();
+        this.syncConflictNavigation();
+    }
+    basisDisplay() { this.renderCategory(ManagerBasis); }
+    mainPageDisplay() { this.renderCategory(ManagerMainPage); }
+    styleDisplay() { this.renderCategory(ManagerStyle); }
+    delayDisplay() { this.renderCategory(ManagerDelay); }
+    groupDisplay() { this.renderCategory(ManagerGroup); }
+    tagDisplay() { this.renderCategory(ManagerTag); }
 }
 
 export { ManagerSettingTab };

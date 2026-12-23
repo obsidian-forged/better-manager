@@ -52,6 +52,8 @@ import type { RibbonModal } from './modal/ribbon-modal';
 import { githubProxyEnabled, resolveGithubUrl } from './github-url';
 import { assertHttpSuccess, errorMessage, errorObject } from './network/http-error';
 
+export type SettingsRefreshResult = { status: 'refreshed' | 'unchanged' | 'conflict' | 'incomplete' | 'busy' | 'local-changes' };
+
 class LocalSettingsUnavailable extends Error {
     constructor() { super('BPM configuration is missing or empty; publication was cancelled'); }
 }
@@ -151,6 +153,7 @@ export default class Manager extends Plugin {
     /** 设备本地的同步保护选择，与运行中的会话分开保存。 */
     private protectionPreference = false;
     private settingsSaveRunning = false;
+    private refreshingSettings = false;
     private settingsEditEpoch = 0;
     private pendingSettingsRequests = 0;
     private pendingSettingsSnapshot?: Record<string, unknown>;
@@ -1236,6 +1239,7 @@ export default class Manager extends Plugin {
     public refreshConfigConflict(): void {
         this.configConflictModal?.refresh();
         this.managerModal?.refreshConfigConflict?.();
+        this.ribbonModal?.refreshConfigConflict?.();
         this.settingsTab?.refreshConfigConflict();
         this.refreshSettingsSaveState();
     }
@@ -1415,17 +1419,18 @@ export default class Manager extends Plugin {
         });
     }
 
-    /** 保护模式由文件事件与打开界面统一跟随共享版本；单机模式在没有未保存编辑时直接采纳外部内容。
-     * Protected mode follows shared revisions through its own checks; local mode adopts external content when idle. */
+    /** 外部文件事件只参与只读提醒；External file events only update advisory counters.
+     * Configuration adoption is reserved for explicit reads. */
     public onExternalSettingsChange(): void {
         this.configProtection?.observeSharedChange();
-        if (!this.configProtection) void this.adoptExternalLocalSettings().catch(error => this.reportError('Adopting external settings failed', error));
+        // 文件事件仅参与只读提醒；File events must not adopt or apply external settings.
     }
 
-    private async adoptExternalLocalSettings(force = false): Promise<void> {
-        if (!force && this.settings.AUTO_KEEP_NEWEST_CONFIG === false) return;
-        if (this.isUnloaded || this.isSavingSettings || this.hasUnsavedSettings) return;
-        if (!force && this.settingsEditors.size > 0) return;
+    private async adoptExternalLocalSettings(force = false): Promise<'same' | 'adopted' | 'busy' | 'incomplete' | 'local-changes'> {
+        if (!force && this.settings.AUTO_KEEP_NEWEST_CONFIG === false) return 'same';
+        if (this.isUnloaded || this.isSavingSettings) return 'busy';
+        if (this.hasUnsavedSettings) return 'local-changes';
+        if (!force && this.settingsEditors.size > 0) return 'busy';
         const attempt = ++this.localAdoptionEpoch;
         const editorEpoch = this.settingsEditorEpoch, editEpoch = this.settingsEditEpoch;
         const before = settingsFingerprint(this.devices?.persistedSettings() ?? this.settings);
@@ -1433,12 +1438,12 @@ export default class Manager extends Plugin {
         // An external read cannot erase an edit, a reopened editor, or a more recent external read.
         if (attempt !== this.localAdoptionEpoch || this.isUnloaded || this.isSavingSettings || this.hasUnsavedSettings
             || editorEpoch !== this.settingsEditorEpoch || editEpoch !== this.settingsEditEpoch
-            || before !== settingsFingerprint(this.devices?.persistedSettings() ?? this.settings)) return;
-        if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw) || !Object.keys(raw).length) return;
+            || before !== settingsFingerprint(this.devices?.persistedSettings() ?? this.settings)) return 'busy';
+        if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw) || !Object.keys(raw).length) return 'incomplete';
         const remote = this.normalizeSettings(raw);
-        if (settingsFingerprint(remote) === this.lastPublishedFingerprint) return;
+        if (settingsFingerprint(remote) === this.lastPublishedFingerprint) return 'same';
         if (this.settings.AUTO_KEEP_NEWEST_CONFIG !== false && this.lastPublishedSettings
-            && timestampOrder(editTime(this.lastPublishedSettings), editTime(remote)) === 1) return;
+            && timestampOrder(editTime(this.lastPublishedSettings), editTime(remote)) === 1) return 'same';
         const management = remote.DEVICE_MANAGEMENT;
         const devices = management !== null && typeof management === 'object' && !Array.isArray(management)
             ? (management as Record<string, unknown>).devices : undefined;
@@ -1453,10 +1458,11 @@ export default class Manager extends Plugin {
         this.rememberLocalBaseline(remote);
         this.persistedSettingsJson = JSON.stringify(this.devices?.persistedSettings() ?? this.settings);
         this.refreshSettingsSaveState();
+        return 'adopted';
     }
 
     /** 合并清单读取，兼容 Obsidian 原地更新注册表；Coalesce reads and invalidate derived metadata caches. */
-    public async refreshPluginManifests(): Promise<boolean> {
+    public async refreshPluginManifests(options: { save?: boolean } = {}): Promise<boolean> {
         if (this.isUnloaded) return false;
         if (this.manifestRefresh) return this.manifestRefresh;
         const work = (async () => {
@@ -1466,7 +1472,7 @@ export default class Manager extends Plugin {
             // 清单读取后立即把名称/描述同步到插件记录，界面与搜索结果保持一致。
             // Apply the fresh metadata to plugin records so the list matches the search results.
             const recordsChanged = this.synchronizePlugins(
-                Object.values(this.appPlugins.manifests).filter(manifest => manifest.id !== this.manifest.id));
+                Object.values(this.appPlugins.manifests).filter(manifest => manifest.id !== this.manifest.id), options);
             this.managerModal?.invalidatePluginCaches();
             return recordsChanged || before !== JSON.stringify(this.appPlugins.manifests);
         })();
@@ -1503,17 +1509,35 @@ export default class Manager extends Plugin {
 
     /** 手动刷新：采纳外部设置、同步插件记录并重绘当前界面。
      * Manual refresh: adopt external settings, resync plugin records and redraw the current view. */
-    public async refreshFromDisk(): Promise<void> {
-        if (this.isUnloaded) return;
-        if (this.configProtection) {
-            await this.configProtection.refreshShared().catch(error => this.reportError('Following the synced configuration failed', error));
-        } else await this.adoptExternalLocalSettings(true).catch(error => this.reportError('Adopting external settings failed', error));
-        await this.refreshPluginManifests();
-        if (this.isUnloaded) return;
-        this.synchronizePlugins(Object.values(this.appPlugins.manifests).filter(manifest => manifest.id !== this.manifest.id), { save: false });
-        await this.managerModal?.reloadShowData();
-        this.refreshConfigConflict();
-        this.refreshSettingsSaveState();
+    public async refreshFromDisk(): Promise<SettingsRefreshResult> {
+        if (this.isUnloaded || this.isSavingSettings || this.devices?.busy || this.refreshingSettings) return { status: 'busy' };
+        this.refreshingSettings = true;
+        const epoch = this.settingsEditEpoch;
+        const protection = this.configProtection;
+        const protectionEpoch = protection?.mutationEpoch;
+        const current = () => !this.isUnloaded && !this.isSavingSettings && !this.devices?.busy
+            && epoch === this.settingsEditEpoch && protectionEpoch === protection?.mutationEpoch;
+        try {
+            let outcome = protection ? await protection.refreshShared({ openConflict: false }) : await this.adoptExternalLocalSettings(true);
+            if (outcome === 'busy') return { status: 'busy' };
+            if (outcome === 'same' && this.hasUnsavedSettings) outcome = 'local-changes';
+            const manifestsChanged = await this.refreshPluginManifests({ save: false });
+            if (this.isUnloaded) return { status: 'busy' };
+            if (outcome === 'conflict' || outcome === 'incomplete') {
+                if (manifestsChanged) await this.managerModal?.reloadShowData();
+                this.refreshConfigConflict();
+                return { status: outcome };
+            }
+            if (!current()) return { status: 'busy' };
+            this.synchronizePlugins(Object.values(this.appPlugins.manifests).filter(manifest => manifest.id !== this.manifest.id), { save: false });
+            if (outcome !== 'local-changes') {
+                await this.devices?.applyAdoptedConfiguration({ filters: outcome === 'adopted' });
+            }
+            await this.managerModal?.reloadShowData();
+            this.refreshConfigConflict();
+            return { status: outcome === 'local-changes' ? 'local-changes'
+                : outcome === 'adopted' || manifestsChanged ? 'refreshed' : 'unchanged' };
+        } finally { this.refreshingSettings = false; }
     }
 
     public async saveSettings(options: { captureDevice?: boolean; automatic?: boolean } = {}) {
@@ -1988,13 +2012,20 @@ export default class Manager extends Plugin {
             if (result.status === 'saved' || result.status === 'noop') {
                 if (current() && result.value) {
                     const before = this.devices?.boundRuntimeFingerprint() ?? '';
-                    if (settingsFingerprint(value) !== settingsFingerprint(result.value)) {
+                    const adoptedSelection = settingsFingerprint(value) !== settingsFingerprint(result.value);
+                    if (adoptedSelection) {
                         this.adoptSettings(result.value);
                         this.devices?.reconcileAfterExplicitSave();
                     }
                     this.persistedSettingsJson = JSON.stringify(this.devices?.persistedSettings() ?? this.settings);
-                    if (before !== (this.devices?.boundRuntimeFingerprint() ?? '') && this.settings.DEVICE_MANAGEMENT?.enabled) {
-                        await this.devices.apply({ refreshViews: false, persist: false });
+                    if (adoptedSelection && this.settings.DEVICE_MANAGEMENT?.enabled) {
+                        await this.devices?.applyAdoptedConfiguration({
+                            runtime: before !== (this.devices?.boundRuntimeFingerprint() ?? ''),
+                        });
+                    }
+                    if (adoptedSelection) {
+                        await this.managerModal?.reloadShowData?.();
+                        if (this.settingsTab?.isVisible) this.settingsTab.renderSettings();
                     }
                 }
                 if (notifySuccess) new Notice(settingsSaveMessage(this.settings.LANGUAGE, result.status === 'noop' ? 'unchanged' : 'saved'), 5000);
@@ -2056,7 +2087,7 @@ export default class Manager extends Plugin {
         this.managerModal.open();
         // 打开管理器时也检查一次共享文件，避免漏掉没有文件事件的同步写入。
         // Also check the shared file on open so a sync write without a file event is still picked up.
-        void this.configProtection?.refreshShared().catch(error => {
+        void this.configProtection?.refreshShared({ openConflict: false }).catch(error => {
             if (!this.isUnloaded) this.reportError('Following the synced configuration failed', error);
         });
     }
@@ -2101,6 +2132,7 @@ export default class Manager extends Plugin {
         }
         await this.refreshRibbonManagerFeature(options);
         if (failures.length) throw new Error(this.translator.t('设备_插件失败', { names: failures.join(', ') }));
+        this.devices?.noteRuntimeApplied();
     }
 
     private getSecretStorage(): SecretStorageLike | null {

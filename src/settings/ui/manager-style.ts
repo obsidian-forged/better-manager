@@ -1,3 +1,4 @@
+import { conflictRow } from '../conflict-row';
 import BaseSetting from "../base-setting";
 import { DropdownComponent, Setting, ToggleComponent } from "obsidian";
 // import Commands from "src/command";
@@ -36,7 +37,7 @@ export default class ManagerBasis extends BaseSetting {
 
     main(): void {
 
-        const overviewLayoutBar = new Setting(this.containerEl)
+        const overviewLayoutBar = conflictRow(new Setting(this.containerEl), ['PLUGIN_OVERVIEW_LAYOUT'])
             .setName(this.manager.translator.t('设置_样式设置_插件总览布局_标题'))
             .setDesc(this.manager.translator.t('设置_样式设置_插件总览布局_描述'));
         const overviewLayoutDropdown = new DropdownComponent(overviewLayoutBar.controlEl);
@@ -48,7 +49,7 @@ export default class ManagerBasis extends BaseSetting {
         });
 
         const t = (key: string) => this.manager.translator.t(key);
-        const toolbarLabelBar = new Setting(this.containerEl)
+        const toolbarLabelBar = conflictRow(new Setting(this.containerEl), ['TOOLBAR_LABEL_MODE'])
             .setName(t('设置_样式设置_功能标签显示_标题'))
             .setDesc(t('设置_样式设置_功能标签显示_描述'));
         const toolbarLabelDropdown = new DropdownComponent(toolbarLabelBar.controlEl);
@@ -60,7 +61,7 @@ export default class ManagerBasis extends BaseSetting {
         const currentLabelMode = this.settings.TOOLBAR_LABEL_MODE || 'active';
         toolbarLabelDropdown.setValue(currentLabelMode);
 
-        const hoverLabelBar = new Setting(this.containerEl)
+        const hoverLabelBar = conflictRow(new Setting(this.containerEl), ['TOOLBAR_HOVER_LABELS'])
             .setName(t('设置_样式设置_悬停标签_标题'))
             .setDesc(t('设置_样式设置_悬停标签_描述'));
         const hoverLabelToggle = new ToggleComponent(hoverLabelBar.controlEl);
@@ -79,7 +80,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.saveAndRefreshManager();
         });
 
-        const itemStyleBar = new Setting(this.containerEl)
+        const itemStyleBar = conflictRow(new Setting(this.containerEl), ['ITEM_STYLE'])
             .setName(this.manager.translator.t('设置_基础设置_目录样式_标题'))
             .setDesc(this.manager.translator.t('设置_基础设置_目录样式_描述'));
         const itemStyleDropdown = new DropdownComponent(itemStyleBar.controlEl);
@@ -90,7 +91,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.saveAndRefreshManager();
         });
 
-        const groupStyleBar = new Setting(this.containerEl)
+        const groupStyleBar = conflictRow(new Setting(this.containerEl), ['GROUP_STYLE'])
             .setName(this.manager.translator.t('设置_基础设置_分组样式_标题'))
             .setDesc(this.manager.translator.t('设置_基础设置_分组样式_描述'));
         const groupStyleDropdown = new DropdownComponent(groupStyleBar.controlEl);
@@ -101,7 +102,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.saveAndRefreshManager();
         });
 
-        const tagStyleBar = new Setting(this.containerEl)
+        const tagStyleBar = conflictRow(new Setting(this.containerEl), ['TAG_STYLE'])
             .setName(this.manager.translator.t('设置_基础设置_标签样式_标题'))
             .setDesc(this.manager.translator.t('设置_基础设置_标签样式_描述'));
         const tagStyleDropdown = new DropdownComponent(tagStyleBar.controlEl);
@@ -112,7 +113,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.saveAndRefreshManager();
         });
 
-        const topBar = new Setting(this.containerEl)
+        const topBar = conflictRow(new Setting(this.containerEl), ['CENTER'])
             .setName(this.manager.translator.t('设置_基础设置_界面居中_标题'))
             .setDesc(this.manager.translator.t('设置_基础设置_界面居中_描述'));
         const topToggle = new ToggleComponent(topBar.controlEl);
@@ -122,7 +123,7 @@ export default class ManagerBasis extends BaseSetting {
             void this.saveAndRefreshManager();
         });
 
-        const fadeOutDisabledPluginsBar = new Setting(this.containerEl)
+        const fadeOutDisabledPluginsBar = conflictRow(new Setting(this.containerEl), ['FADE_OUT_DISABLED_PLUGINS'])
             .setName(this.manager.translator.t('设置_基础设置_淡化插件_标题'))
             .setDesc(this.manager.translator.t('设置_基础设置_淡化插件_描述'));
         const fadeOutDisabledPluginsToggle = new ToggleComponent(fadeOutDisabledPluginsBar.controlEl);

@@ -32,6 +32,7 @@ class Element {
     toggleClass(name, enabled) { if (enabled) this.classes.add(name); else this.classes.delete(name); }
     closest() { return null; }
     querySelector(selector) {
+        if (selector.startsWith(':scope > .')) return this.children.find(child => child.classes.has(selector.slice(10))) ?? null;
         for (const child of this.children) {
             if (selector.startsWith('.') ? child.classes.has(selector.slice(1)) : child.tag === selector) return child;
             const nested = child.querySelector(selector);
@@ -104,6 +105,20 @@ function fixture() {
     return { panel, rendered, scopes: () => scopes };
 }
 const buttons = host => host.children[0].children[0].children.filter(child => child.tag === 'button');
+
+test('Ribbon conflict bindings use stable identities and the rendered preset rather than list positions', () => {
+    const { panel } = fixture(), icon = new Element(), group = new Element();
+    panel.manager.settings.DEVICE_MANAGEMENT = { enabled: true };
+    panel.manager.devices = { selectedScope: () => ({ type: 'phone', presetId: 'travel' }) };
+    panel.markConflictRow(icon, 'RIBBON_SETTINGS', 'ribbon', 'plugin:open');
+    panel.markConflictRow(group, 'RIBBON_GROUPS', 'ribbonGroups', 'group-1');
+    assert.deepEqual(JSON.parse(icon.attributes['data-bpm-conflict-path']), ['ribbon', '@plugin:open']);
+    assert.deepEqual(JSON.parse(group.attributes['data-bpm-conflict-path']), ['ribbonGroups', '@group-1']);
+    assert.equal(icon.attributes['data-bpm-conflict-section'], 'preset:phone:travel');
+    panel.manager.devices = undefined; panel.markConflictRow(icon, 'RIBBON_SETTINGS', 'ribbon', 'plugin:open');
+    assert.deepEqual(JSON.parse(icon.attributes['data-bpm-conflict-path']), ['RIBBON_SETTINGS', '@plugin:open']);
+    assert.equal(icon.attributes['data-bpm-conflict-section'], 'settings');
+});
 
 test('embedded Ribbon supports multi-select status filters and clears them via All', () => {
     const { panel, rendered, scopes } = fixture();
@@ -419,16 +434,21 @@ test('conflict warnings use one notice icon while navigation keeps accessible te
     modal.modalEl = { querySelectorAll: selector => selector.startsWith('.manager-toolbar__tab') ? [pluginTab, ribbonTab]
         : selector === '.manager-mobile-page-switch' ? [mobile] : [more] };
     modal.syncConflictNavigation(); modal.syncConflictNavigation();
-    assert.equal(labels.get('plugins'), 'Plugins · Differences'); assert.equal(labels.get('ribbon'), 'Ribbon');
+    assert.equal(labels.get('plugins'), 'Plugins'); assert.equal(labels.get('ribbon'), 'Ribbon');
     assert.equal(pluginTab.attributes.title, 'Plugins · This feature has different settings');
     assert.equal(pluginTab.attributes['aria-label'], 'Open plugins · This feature has different settings');
-    assert.ok(controls.every((control, index) => control.children.length === children[index].length
-        && control.children.every((child, childIndex) => child === children[index][childIndex])));
+    assert.ok(controls.every((control, index) => children[index].every((child, childIndex) => child === control.children[childIndex])));
+    controls.forEach((control, index) => {
+        const badges = control.children.filter(child => child.classes.has('bpm-feature-conflict-badge'));
+        assert.equal(badges.length, 0);
+        assert.equal(control.classes.has('bpm-has-feature-conflict'), index !== 1);
+    });
     const notice = new loaded.exports.SyncNoticeView(modal.manager, host, () => {});
     const all = element => element.children.flatMap(child => [child, ...all(child)]);
     assert.equal(all(host).filter(element => element.icon === 'triangle-alert').length, 1);
     assert.equal(all(host).some(element => element.classes.has('bpm-feature-difference')), false);
     differences = new Set(); modal.syncConflictNavigation();
+    assert.ok(controls.every(control => !control.children.some(child => child.classes.has('bpm-feature-conflict-badge'))));
     assert.equal(labels.get('plugins'), 'Plugins');
     assert.equal(pluginTab.attributes.title, 'Plugins'); assert.equal(pluginTab.attributes['aria-label'], 'Open plugins');
     modal.manager.configProtection.protection.paused = false; notice.refresh();

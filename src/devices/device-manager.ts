@@ -57,6 +57,7 @@ export class DeviceManager {
     public busy = false;
     public boundPresetId = '';
     private ready = false;
+    private appliedRuntimeFingerprint?: string;
     private readonly storageKey = 'better-plugins-manager-device';
     private readonly disabledBindingKey = 'better-plugins-manager-disabled-binding';
     /** 本次会话里手动删除的设备，合并磁盘记录时不得复活 / IDs removed in this session. */
@@ -468,7 +469,39 @@ export class DeviceManager {
         if (!previous || !this.ready || !this.data.enabled) return;
         if (this.presetById(previous.scope.presetId)) this.selections[previous.page] = previous.scope.key;
         const scope = this.selectedScope(previous.page);
-        if (!this.isLiveScope(scope)) this.project(scope, previous.page);
+        if (!this.isLiveScope(scope)) this.project(scope, previous.page, true);
+    }
+
+    private runtimeConfigurationFingerprint(): string {
+        return settingsFingerprint([this.boundPresetId, this.pluginStates(), this.manager.settings.DELAY,
+            this.manager.settings.DELAYS, this.manager.settings.ON_DEMAND, this.manager.settings.FEATURES,
+            this.manager.settings.RIBBON_SETTINGS, this.manager.settings.RIBBON_GROUPS,
+            this.manager.settings.RIBBON_MANAGER_ENABLED, this.boundPreset()?.appearance]);
+    }
+    /** 仅成功应用后记录，失败的刷新可以重试；Record success so failed applications remain retryable. */
+    noteRuntimeApplied(): void { this.appliedRuntimeFingerprint = this.runtimeConfigurationFingerprint(); }
+
+    /** 显式采纳后应用本机预设，不捕获或保存外域预览；Apply accepted state without saving a projected scope. */
+    async applyAdoptedConfiguration(options: { runtime?: boolean; filters?: boolean } = {}): Promise<void> {
+        await this.run(async () => {
+            const previous = this.projection;
+            this.projection = undefined;
+            if (previous) this.restoreLive(previous.live);
+            try {
+                if (this.data.enabled) await this.applyEffective({ appearance: false });
+                const needsRuntime = options.runtime !== false
+                    && this.appliedRuntimeFingerprint !== this.runtimeConfigurationFingerprint();
+                if (needsRuntime) {
+                    if (this.data.enabled) await this.applyEffective();
+                    await this.manager.applyDeviceConfiguration({ refreshViews: false });
+                    this.noteRuntimeApplied();
+                }
+            } finally {
+                if (previous && this.data.enabled && this.presetById(previous.scope.presetId)
+                    && !this.isLiveScope(previous.scope)) this.project(previous.scope, previous.page, true);
+                if (options.filters !== false) this.manager.managerModal?.usePersistedFiltersAsSessionFilters?.();
+            }
+        });
     }
 
     /** 放弃草稿后恢复已保存的设备与运行态，保留此后产生的草稿和会话覆盖。 */
@@ -573,7 +606,7 @@ export class DeviceManager {
         });
     }
 
-    private project(scope: DeviceScope, page: ScopePage): void {
+    private project(scope: DeviceScope, page: ScopePage, filtersFromSettings = false): void {
         const settings = this.manager.settings;
         this.projection = {
             page,
@@ -583,7 +616,7 @@ export class DeviceManager {
                 ribbonGroups: normalizeRibbonGroups(settings.RIBBON_GROUPS),
                 ribbonEnabled: settings.RIBBON_MANAGER_ENABLED,
                 plugins: this.pluginStates(),
-                filters: this.pluginFilters(),
+                filters: this.pluginFilters(!filtersFromSettings),
             },
         };
         const preset = this.effectiveForScope(scope);
@@ -690,8 +723,8 @@ export class DeviceManager {
     private pluginStates(): Record<string, DevicePluginState> {
         return Object.fromEntries(this.manager.settings.Plugins.map(plugin => [plugin.id, { enabled: plugin.enabled, delay: plugin.delay }]));
     }
-    private pluginFilters(): DevicePluginFilters {
-        const active = this.manager.managerModal?.getCurrentDeviceFilters();
+    private pluginFilters(useView = true): DevicePluginFilters {
+        const active = useView ? this.manager.managerModal?.getCurrentDeviceFilters() : undefined;
         if (active) return active;
         const settings = this.manager.settings;
         const values = (items: string[] | undefined, fallback: string): string[] => [...(items?.length ? items : [fallback]).filter(Boolean)];

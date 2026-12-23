@@ -323,8 +323,10 @@ test('conflict choices keep all-source actions in a fixed footer with labels ins
         assert.equal(style(nodes.get('conflictIncoming'), 'background'), 'transparent');
     }
     assert.doesNotMatch(css, /\.bpm-config-conflict-anchor|\.bpm-config-conflict__(?:versions|version|field)\b/);
-    assert.match(css, /\.bpm-config-conflict__differences\b/);
-    assert.match(css, /\.bpm-config-conflict__diff-toggle\b/);
+    assert.doesNotMatch(css, /\.bpm-config-conflict__(?:differences|diff-toggle)\b/);
+    assert.match(css, /\.bpm-has-item-conflict\b/);
+    assert.match(css, /\.bpm-has-feature-conflict[^{}]*\{[^}]*box-shadow:\s*inset 0 -2px var\(--text-warning\)/);
+    assert.doesNotMatch(css, /\.bpm-feature-conflict-badge\b/);
 });
 
 test('sync notices share their component outside the manager and follow each toolbar size', () => {
@@ -407,4 +409,19 @@ test('mobile rollback opt-in keeps readable text and complete Preview tags befor
         assert.equal(style(action, 'height'), 'auto');
         assert.equal(style(toggle, 'height'), '24px');
     }
+});
+
+test('toggles keep their thumbs aligned under Obsidian toggle CSS variables', () => {
+    const root = postcss.parse(css);
+    const declarations = selector => {
+        const rule = [...root.nodes].find(node => node.type === 'rule' && node.selector === selector);
+        assert.ok(rule, `missing rule: ${selector}`);
+        return Object.fromEntries(rule.nodes.filter(node => node.type === 'decl').map(node => [node.prop, node.value]));
+    };
+    const cardToggle = declarations('.manager-container:not(.manager-container--mobile) .manager-plugin-card__actions .checkbox-container');
+    assert.equal(cardToggle['--toggle-width'], '40px');
+    const tagToggle = declarations('.modal.manager-taxonomy-editor.manager-tag-editor .checkbox-container.manager-tag-editor__toggle::after');
+    const tagToggleEnabled = declarations('.modal.manager-taxonomy-editor.manager-tag-editor .checkbox-container.manager-tag-editor__toggle.is-enabled::after');
+    assert.equal(tagToggle.translate, 'none');
+    assert.equal(tagToggleEnabled.translate, 'none');
 });

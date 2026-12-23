@@ -9,6 +9,8 @@ import { SystemRibbonManager } from "../manager/system-ribbon-manager";
 import { DeviceScopeBar } from "../devices/device-scope-bar";
 import { ScopeSelect } from "../ui/scope-select";
 import { MultiSelectFilter } from "../ui/multi-select-filter";
+import { ConfigItemMarkers } from '../settings/item-markers';
+import { bindConflictPreview } from '../settings/conflict-row';
 
 class GroupIconPicker extends FuzzySuggestModal<string> {
     constructor(app: App, private readonly choose: (icon: string) => void) { super(app); }
@@ -37,6 +39,22 @@ export class RibbonModal extends Modal {
     private readonly frames = new Set<{ view: Window; id: number; run: () => void; flush: boolean }>();
     private renderToolbarInRoot = true;
     private groupSelects: ScopeSelect[] = [];
+    private itemMarkers?: ConfigItemMarkers;
+
+    /** Standalone windows own their markers; embedded pages use the manager's instance. / 独立窗口自行维护标记，嵌入页复用管理器实例。 */
+    public refreshConfigConflict(): void {
+        if (!this.renderToolbarInRoot || !this.manager.configProtection) return;
+        this.itemMarkers ??= new ConfigItemMarkers(this.manager, this.renderRootEl ?? this.contentEl);
+        this.itemMarkers.apply();
+    }
+
+    /** Stable identities survive filtering and reordering. / 稳定身份在筛选与排序后保持不变。 */
+    private markConflictRow(row: HTMLElement, settingKey: string, presetKey: string, id: string): void {
+        const devices = this.manager.devices;
+        const scope = this.manager.settings.DEVICE_MANAGEMENT?.enabled ? devices?.selectedScope('ribbon') : undefined;
+        row.setAttribute('data-bpm-conflict-section', scope ? `preset:${scope.type}:${scope.presetId}` : 'settings');
+        row.setAttribute('data-bpm-conflict-path', JSON.stringify([scope ? presetKey : settingKey, `@${id}`]));
+    }
 
     /** 重绘、换页与关闭均清理菜单监听；Clean up shared menus across rendering and page lifecycles. */
     closeGroupMenus(): void {
@@ -101,6 +119,7 @@ export class RibbonModal extends Modal {
         const root = this.renderRootEl ?? this.contentEl;
         const list = root.querySelector<HTMLElement>('.draggable-list-container');
         if (list) this.renderFilteredList(root, list);
+        this.refreshConfigConflict();
     }
 
     /** 列表与外置筛选栏共用一次刷新，避免高亮和数量停在旧状态；Refresh external controls with the list. */
@@ -198,6 +217,7 @@ export class RibbonModal extends Modal {
     display(targetEl?: HTMLElement, showToolbar = this.renderToolbarInRoot) {
         this.closeGroupMenus();
         const contentEl = targetEl || this.renderRootEl || this.contentEl;
+        if (this.renderRootEl && this.renderRootEl !== contentEl) { this.itemMarkers?.destroy(); this.itemMarkers = undefined; }
         this.renderRootEl = contentEl;
         this.renderToolbarInRoot = showToolbar;
         contentEl.empty();
@@ -213,6 +233,7 @@ export class RibbonModal extends Modal {
         if (!Platform.isMobileApp) this.renderGroups(contentEl);
         this.renderDraggableList(contentEl);
         this.refreshExternalFilterBar();
+        this.refreshConfigConflict();
     }
 
     private renderToolbar(containerEl: HTMLElement) {
@@ -386,6 +407,7 @@ export class RibbonModal extends Modal {
         for (const group of groups) {
             // 每个分组占约 1/4 行：图标在名称输入框左侧。
             const cell = grid.createDiv('ribbon-group-card');
+            this.markConflictRow(cell, 'RIBBON_GROUPS', 'ribbonGroups', group.id);
             cell.setAttribute('aria-label', t('Ribbon_分组项目', { count: group.members.length }));
             const iconButton = new ExtraButtonComponent(cell);
             iconButton.setIcon(group.icon || 'folder').setTooltip(t('Ribbon_选择分组图标'))
@@ -415,6 +437,18 @@ export class RibbonModal extends Modal {
                 this.displayWithoutSearch();
             });
             removeButton.extraSettingsEl.addClass('ribbon-group-card__remove');
+            const previewGroup = (value: unknown, active = true) => {
+                const selected = value && typeof value === 'object' ? value : undefined;
+                const name: unknown = selected ? Reflect.get(selected, 'name') : undefined;
+                const icon: unknown = selected ? Reflect.get(selected, 'icon') : undefined;
+                const members: unknown = selected ? Reflect.get(selected, 'members') : undefined;
+                nameInput.setValue(typeof name === 'string' ? name : '').setDisabled(active);
+                iconButton.setIcon(typeof icon === 'string' ? icon : 'folder').setDisabled(active);
+                removeButton.setDisabled(active);
+                cell.toggleClass('bpm-conflict-preview-removed', !selected);
+                cell.setAttribute('aria-label', t('Ribbon_分组项目', { count: Array.isArray(members) ? members.length : 0 }));
+            };
+            bindConflictPreview(cell, previewGroup, () => previewGroup(group, false));
         }
     }
 
@@ -432,6 +466,7 @@ export class RibbonModal extends Modal {
     displayWithoutSearch(targetEl?: HTMLElement, showToolbar = this.renderToolbarInRoot) {
         this.closeGroupMenus();
         const contentEl = targetEl || this.renderRootEl || this.contentEl;
+        if (this.renderRootEl && this.renderRootEl !== contentEl) { this.itemMarkers?.destroy(); this.itemMarkers = undefined; }
         this.renderRootEl = contentEl;
         this.renderToolbarInRoot = showToolbar;
         contentEl.empty();
@@ -446,6 +481,7 @@ export class RibbonModal extends Modal {
         if (!Platform.isMobileApp) this.renderGroups(contentEl);
         this.renderDraggableList(contentEl);
         this.refreshExternalFilterBar();
+        this.refreshConfigConflict();
     }
 
     /** 过滤按钮组 + 搜索框；嵌入式 ribbon 页把它挂到概览标题里。 */
@@ -606,6 +642,7 @@ export class RibbonModal extends Modal {
             itemEl.addClass("draggable-item");
             itemEl.setAttr("data-index", displayIndex.toString());
             itemEl.setAttr("data-item-id", item.bpmUniqueId);
+            this.markConflictRow(itemEl, 'RIBBON_SETTINGS', 'ribbon', item.bpmUniqueId);
             itemEl.toggleClass("is-hidden", !item.visible);
             setting.nameEl.addClass("ribbon-manager-item-name-root");
             setting.controlEl.addClass("ribbon-manager-item-control-root");
@@ -624,6 +661,7 @@ export class RibbonModal extends Modal {
                 },
             });
             const commitOrder = () => {
+                if (this.manager.configProtection?.conflictChoices) return;
                 const total = this.manager.settings.RIBBON_SETTINGS.length;
                 const parsed = Number.parseInt(orderInput.value, 10);
                 const target = Number.isFinite(parsed) ? Math.min(total, Math.max(1, parsed)) : actualOrder + 1;
@@ -649,7 +687,7 @@ export class RibbonModal extends Modal {
 
             const textWrap = itemContent.createDiv({ cls: "ribbon-manager-item-text" });
             const titleLine = textWrap.createDiv({ cls: "ribbon-manager-item-title-line" });
-            titleLine.createDiv({
+            const nameEl = titleLine.createDiv({
                 text: item.name || this.manager.translator.t("Ribbon_未命名"),
                 cls: `setting-item-name${pluginDisabled ? " ribbon-manager-item-name--disabled" : ""}`
             });
@@ -673,13 +711,13 @@ export class RibbonModal extends Modal {
 
             // 可见性按钮
             const visibilityDiv = controlBar.createDiv({ cls: "ribbon-manager-control-visibility" });
-            const syncVisibilityRow = () => {
-                itemEl.toggleClass("is-hidden", !item.visible);
-                stateEl.setText(item.visible ? t("管理器_状态_显示中") : t("管理器_状态_已隐藏"));
-                stateEl.toggleClass("is-visible", item.visible);
-                stateEl.toggleClass("is-hidden", !item.visible);
-                visibilityButton.setIcon(item.visible ? "eye" : "eye-off")
-                    .setTooltip(this.manager.translator.t(item.visible ? "Ribbon_隐藏" : "Ribbon_显示"));
+            const syncVisibilityRow = (visible = item.visible) => {
+                itemEl.toggleClass("is-hidden", !visible);
+                stateEl.setText(visible ? t("管理器_状态_显示中") : t("管理器_状态_已隐藏"));
+                stateEl.toggleClass("is-visible", visible);
+                stateEl.toggleClass("is-hidden", !visible);
+                visibilityButton.setIcon(visible ? "eye" : "eye-off")
+                    .setTooltip(this.manager.translator.t(visible ? "Ribbon_隐藏" : "Ribbon_显示"));
             };
             const visibilityButton = new ButtonComponent(visibilityDiv)
                 .setIcon(item.visible ? "eye" : "eye-off")
@@ -698,6 +736,7 @@ export class RibbonModal extends Modal {
                     }), true);
                 });
 
+            let groupDropdown: ScopeSelect | undefined;
             if (!item.bpmUniqueId.startsWith(RIBBON_GROUP_ITEM_PREFIX)) {
                 const dropdown = ScopeSelect.compact(setting.controlEl, t('Ribbon_分组'), groupOfItem?.id ?? '',
                     [{ value: '', label: t('Ribbon_未分组') }, ...this.manager.settings.RIBBON_GROUPS.map(group => ({ value: group.id, label: group.name }))], id => {
@@ -723,6 +762,7 @@ export class RibbonModal extends Modal {
                         this.displayWithoutSearch();
                     });
                 dropdown.field.addClass('ribbon-manager-group-select');
+                groupDropdown = dropdown;
                 this.groupSelects.push(dropdown);
             }
 
@@ -733,9 +773,27 @@ export class RibbonModal extends Modal {
             });
             setIcon(handle, "grip-vertical");
             handle.setAttr("draggable", "true");
-            handle.addEventListener("pointerdown", (e) => this.startDrag(itemEl, displayIndex, item, e));
+            handle.addEventListener("pointerdown", (e) => { if (!this.manager.configProtection?.conflictChoices) this.startDrag(itemEl, displayIndex, item, e); });
             // 阻止原生拖拽，使用 pointer events 模拟
             handle.addEventListener("dragstart", (e) => e.preventDefault());
+            // A selected source paints controls only; it never mutates the item or native Ribbon. / 来源预览只更新控件，不改条目或原生边栏。
+            const previewItem = (value: unknown, active = true) => {
+                const selected = value && typeof value === 'object' ? value : undefined;
+                const visible: unknown = selected ? Reflect.get(selected, 'visible') : undefined;
+                const order: unknown = selected ? Reflect.get(selected, 'order') : undefined;
+                const name: unknown = selected ? Reflect.get(selected, 'name') : undefined;
+                const icon: unknown = selected ? Reflect.get(selected, 'icon') : undefined;
+                syncVisibilityRow(visible === true);
+                nameEl.setText(typeof name === 'string' ? name : t('Ribbon_未命名'));
+                orderInput.value = typeof order === 'number' && Number.isFinite(order) ? `${order + 1}` : '';
+                orderInput.disabled = active;
+                visibilityButton.setDisabled(active);
+                if (groupDropdown) groupDropdown.trigger.disabled = active;
+                handle.setAttribute('aria-disabled', `${active}`);
+                itemEl.toggleClass('bpm-conflict-preview-removed', !selected);
+                this.renderRibbonItemIcon(iconEl, { ...item, icon: typeof icon === 'string' ? icon : '' });
+            };
+            bindConflictPreview(itemEl, previewItem, () => previewItem(item, false));
         });
     }
 
@@ -947,6 +1005,7 @@ export class RibbonModal extends Modal {
     }
 
     onClose(): void {
+        this.itemMarkers?.destroy(); this.itemMarkers = undefined;
         this.clearFrames();
         this.clearDragListeners();
         this.ghostEl?.remove();

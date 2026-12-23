@@ -8,7 +8,10 @@ import { SyncNoticeView } from '../ui/sync-notice-view';
 import { SettingsSaveButton } from '../ui/settings-save-button';
 import { SettingsCloseController } from '../ui/settings-close-controller';
 import { ConfigItemMarkers } from '../settings/item-markers';
+import { bindConflictPreview } from '../settings/conflict-row';
+import { notifySettingsRefresh } from '../settings/refresh-notice';
 import { conflictFeaturePages, ConflictFeaturePage } from '../settings/conflict-features';
+import { describeFeatureConflict } from '../settings/conflict-marker';
 import { isToolInPage, ToolScope } from '../ui/tool-visibility';
 import { featureEnabled, toolEnabled, FeatureId, ToolId } from '../features';
 import { DevicePanel } from '../devices/device-panel';
@@ -2952,8 +2955,7 @@ export class ManagerModal extends Modal {
             }
             menu.addItem(item => item.setTitle(t('管理器_刷新_标题')).setIcon('refresh-ccw')
                 .onClick(this.action(async () => {
-                    await this.manager.refreshFromDisk();
-                    new Notice(t('管理器_刷新_完成'), 3000);
+                    notifySettingsRefresh(this.manager, await this.manager.refreshFromDisk());
                 })));
             menu.addSeparator();
             menu.addItem(item => item.setTitle(t('任务_标题')).setIcon('cloud-download')
@@ -3274,11 +3276,8 @@ export class ManagerModal extends Modal {
         button.disabled = items.length === 0;
         button.addEventListener('click', () => {
             const menu = new Menu();
-            const differences = this.getConflictFeaturePages();
             for (const item of items) {
-                const title = differences.has(this.conflictFeaturePage(item.page))
-                    ? `${item.label} · ${protectionText(this.manager, 'differences')}` : item.label;
-                menu.addItem(option => option.setTitle(title).setIcon(item.icon).setChecked(item.page === currentPage)
+                menu.addItem(option => option.setTitle(item.label).setIcon(item.icon).setChecked(item.page === currentPage)
                     .onClick(() => {
                         if (item.page === currentPage) return;
                         this.setDesktopPage(item.page);
@@ -4809,6 +4808,7 @@ export class ManagerModal extends Modal {
         }
         // 计算页尾
         this.updateStats();
+        this.refreshConfigConflict();
     }
 
     private getCounts() {
@@ -5985,6 +5985,7 @@ export class ManagerModal extends Modal {
         ]);
         if (!this.isRenderCurrent(renderGeneration, page)) return;
         const scopedTheme = this.getScopedThemeName();
+        const previewSnippetStates = new Map<string, boolean>();
         if (this.manager.devices?.isProjectingForeign('themes')) {
             themes.forEach((theme) => { theme.active = theme.name === scopedTheme; });
         }
@@ -6079,6 +6080,8 @@ export class ManagerModal extends Modal {
         for (const profile of visibleProfiles) {
             if (!this.isRenderCurrent(renderGeneration, page)) return;
             const itemEl = new Setting(profileList);
+            itemEl.settingEl.setAttribute('data-bpm-conflict-section', 'settings');
+            itemEl.settingEl.setAttribute('data-bpm-conflict-path', JSON.stringify(['APPEARANCE_PROFILES', `@${profile.id}`]));
             itemEl.setClass("manager-item");
             itemEl.settingEl.addClass("manager-theme-card");
             itemEl.settingEl.addClass("manager-appearance-profile-card");
@@ -6093,10 +6096,12 @@ export class ManagerModal extends Modal {
             const titleRow = itemEl.nameEl.createDiv("manager-theme-card__title-row");
             const iconWrap = titleRow.createSpan({ cls: "manager-theme-card__icon" });
             setIcon(iconWrap, "layers-3");
-            titleRow.createSpan({ cls: "manager-theme-card__name", text: profile.name, title: profile.name });
-            if (profile.theme) titleRow.createSpan({ cls: "manager-theme-card__chip is-source", text: profile.theme });
-            titleRow.createSpan({ cls: "manager-theme-card__chip", text: t(profile.mode === "exact" ? "外观总览_方案_精确模式" : "外观总览_方案_合并模式") });
-            if (profile.autoApplyOnTheme) titleRow.createSpan({ cls: "manager-theme-card__chip is-active", text: t("外观总览_方案_自动应用短") });
+            const profileName = titleRow.createSpan({ cls: "manager-theme-card__name", text: profile.name, title: profile.name });
+            const profileTheme = titleRow.createSpan({ cls: "manager-theme-card__chip is-source", text: profile.theme || '' });
+            profileTheme.hidden = !profile.theme;
+            const profileMode = titleRow.createSpan({ cls: "manager-theme-card__chip", text: t(profile.mode === "exact" ? "外观总览_方案_精确模式" : "外观总览_方案_合并模式") });
+            const profileAuto = titleRow.createSpan({ cls: "manager-theme-card__chip is-active", text: t("外观总览_方案_自动应用短") });
+            profileAuto.hidden = !profile.autoApplyOnTheme;
 
             const meta = itemEl.descEl.createDiv("manager-theme-card__meta");
             const addMeta = (iconName: string, label: string, value: string) => {
@@ -6104,10 +6109,10 @@ export class ManagerModal extends Modal {
                 const rowIcon = row.createSpan({ cls: "manager-theme-card__meta-icon" });
                 setIcon(rowIcon, iconName);
                 row.createSpan({ cls: "manager-theme-card__meta-label", text: label });
-                row.createSpan({ cls: "manager-theme-card__meta-value", text: value, title: value });
+                return row.createSpan({ cls: "manager-theme-card__meta-value", text: value, title: value });
             };
-            addMeta("badge-check", t("外观总览_方案_启用片段数"), `${profile.enableSnippets.length}`);
-            addMeta("circle-minus", t("外观总览_方案_禁用片段数"), `${profile.disableSnippets.length}`);
+            const enableCount = addMeta("badge-check", t("外观总览_方案_启用片段数"), `${profile.enableSnippets.length}`);
+            const disableCount = addMeta("circle-minus", t("外观总览_方案_禁用片段数"), `${profile.disableSnippets.length}`);
 
             const applyBtn = new ButtonComponent(itemEl.controlEl);
             applyBtn.setIcon("wand-sparkles");
@@ -6130,6 +6135,24 @@ export class ManagerModal extends Modal {
                 if (!(await confirmWithModal(this.app, this.manager, t("外观总览_方案_删除确认", { name: profile.name })))) return;
                 await this.deleteAppearanceProfile(profile.id);
             }));
+            const previewProfile = (value: unknown, active = true) => {
+                const selected = value && typeof value === 'object' ? value : undefined;
+                const name: unknown = selected ? Reflect.get(selected, 'name') : undefined;
+                const theme: unknown = selected ? Reflect.get(selected, 'theme') : undefined;
+                const enabled: unknown = selected ? Reflect.get(selected, 'enableSnippets') : undefined;
+                const disabled: unknown = selected ? Reflect.get(selected, 'disableSnippets') : undefined;
+                profileName.setText(typeof name === 'string' ? name : profile.name);
+                profileName.setAttribute('title', typeof name === 'string' ? name : profile.name);
+                profileTheme.setText(typeof theme === 'string' ? theme : ''); profileTheme.hidden = !theme;
+                itemEl.settingEl.toggleClass('is-active-theme', typeof theme === 'string' && theme === this.getActiveThemeName());
+                profileMode.setText(t(selected && Reflect.get(selected, 'mode') === 'exact' ? '外观总览_方案_精确模式' : '外观总览_方案_合并模式'));
+                profileAuto.hidden = !selected || Reflect.get(selected, 'autoApplyOnTheme') !== true;
+                enableCount.setText(`${Array.isArray(enabled) ? enabled.length : 0}`);
+                disableCount.setText(`${Array.isArray(disabled) ? disabled.length : 0}`);
+                applyBtn.setDisabled(active); editBtn.setDisabled(active); deleteBtn.setDisabled(active);
+                itemEl.settingEl.toggleClass('bpm-conflict-preview-removed', !selected);
+            };
+            bindConflictPreview(itemEl.settingEl, previewProfile, () => previewProfile(profile, false));
         }
         }
 
@@ -6155,6 +6178,7 @@ export class ManagerModal extends Modal {
             if (!this.isRenderCurrent(renderGeneration, page)) return;
             const boundProfile = this.getAutoAppearanceProfileForTheme(theme.name);
             const itemEl = new Setting(themeList);
+            this.markAppearanceConflictRow(itemEl.settingEl, ['appearance', 'theme'], theme.name);
             itemEl.setClass("manager-item");
             itemEl.settingEl.addClass("manager-theme-card");
             itemEl.settingEl.toggleClass("is-active-theme", theme.active);
@@ -6170,7 +6194,8 @@ export class ManagerModal extends Modal {
             const iconWrap = titleRow.createSpan({ cls: "manager-theme-card__icon" });
             setIcon(iconWrap, theme.active ? "badge-check" : "palette");
             titleRow.createSpan({ cls: "manager-theme-card__name", text: theme.name, title: theme.name });
-            if (theme.active) titleRow.createSpan({ cls: "manager-theme-card__chip is-active", text: t("外观总览_状态_当前") });
+            const currentThemeChip = titleRow.createSpan({ cls: "manager-theme-card__chip is-active", text: t("外观总览_状态_当前") });
+            currentThemeChip.hidden = !theme.active;
             if (theme.version) titleRow.createSpan({ cls: "manager-theme-card__chip", text: `v${theme.version}` });
             if (theme.repo || theme.source) titleRow.createSpan({ cls: "manager-theme-card__chip is-source", text: t("外观总览_状态_已追踪") });
             if (boundProfile) titleRow.createSpan({ cls: "manager-theme-card__chip is-active", text: t("外观总览_方案_已绑定") });
@@ -6192,6 +6217,7 @@ export class ManagerModal extends Modal {
                 addMeta("radio-tower", t("外观总览_字段_最新"), theme.source.latestReleaseTag || theme.source.latestVersion || "");
             }
 
+            let applyBoundBtn: ButtonComponent | undefined;
             const activateBtn = new ButtonComponent(itemEl.controlEl);
             activateBtn.setIcon(theme.active ? "badge-check" : "paintbrush");
             activateBtn.setTooltip(boundProfile ? t("外观总览_方案_应用绑定", { name: boundProfile.name }) : (theme.active ? t("外观总览_操作_当前主题") : t("外观总览_操作_使用主题")));
@@ -6199,9 +6225,20 @@ export class ManagerModal extends Modal {
             activateBtn.onClick(this.action(async () => {
                 await this.activateThemeWithBoundProfile(theme.name);
             }));
+            const previewTheme = (value: unknown, active = true) => {
+                const selected = typeof value === 'string' && value === theme.name;
+                itemEl.settingEl.toggleClass('is-active-theme', selected);
+                currentThemeChip.hidden = !selected;
+                setIcon(iconWrap, selected ? 'badge-check' : 'palette');
+                activateBtn.setIcon(selected ? 'badge-check' : 'paintbrush').setDisabled(active || selected);
+                applyBoundBtn?.setDisabled(active);
+                activateBtn.setTooltip(boundProfile ? t('外观总览_方案_应用绑定', { name: boundProfile.name })
+                    : t(selected ? '外观总览_操作_当前主题' : '外观总览_操作_使用主题'));
+            };
+            bindConflictPreview(itemEl.settingEl, previewTheme, () => previewTheme(theme.active ? theme.name : undefined, false));
 
             if (boundProfile && theme.active) {
-                const applyBoundBtn = new ButtonComponent(itemEl.controlEl);
+                applyBoundBtn = new ButtonComponent(itemEl.controlEl);
                 applyBoundBtn.setIcon("wand-sparkles");
                 applyBoundBtn.setTooltip(t("外观总览_方案_应用绑定", { name: boundProfile.name }));
                 applyBoundBtn.onClick(this.action(async () => {
@@ -6246,6 +6283,7 @@ export class ManagerModal extends Modal {
         for (const snippet of visibleSnippets) {
             if (!this.isRenderCurrent(renderGeneration, page)) return;
             const itemEl = new Setting(snippetList);
+            this.markAppearanceConflictRow(itemEl.settingEl, ['appearance', 'snippets', snippet.id]);
             itemEl.setClass("manager-item");
             itemEl.settingEl.addClass("manager-theme-card");
             itemEl.settingEl.addClass("manager-css-snippet-card");
@@ -6277,13 +6315,16 @@ export class ManagerModal extends Modal {
             const toggle = new ToggleComponent(itemEl.controlEl);
             toggle.setTooltip(snippet.enabled ? t("外观总览_操作_禁用片段") : t("外观总览_操作_启用片段"));
             toggle.setValue(snippet.enabled);
-            const syncSnippetCardState = (enabled: boolean) => {
-                snippet.enabled = enabled;
+            const paintSnippetCardState = (enabled: boolean) => {
                 itemEl.settingEl.toggleClass("is-active-theme", enabled);
                 statusChip.toggleClass("is-active", enabled);
                 statusChip.setText(enabled ? t("外观总览_状态_已启用") : t("外观总览_状态_已禁用"));
                 setIcon(iconWrap, enabled ? "badge-check" : "file-code-2");
                 toggle.setTooltip(enabled ? t("外观总览_操作_禁用片段") : t("外观总览_操作_启用片段"));
+            };
+            const syncSnippetCardState = (enabled: boolean) => {
+                snippet.enabled = enabled;
+                paintSnippetCardState(enabled);
                 this.renderAppearanceStats(themes, snippets);
             };
             toggle.onChange(this.action(async (enabled) => {
@@ -6301,6 +6342,19 @@ export class ManagerModal extends Modal {
                     toggle.setDisabled(false);
                 }
             }));
+            bindConflictPreview(itemEl.settingEl, (value: unknown) => {
+                const enabled = value === true;
+                toggle.setValue(enabled).setDisabled(true);
+                paintSnippetCardState(enabled);
+                previewSnippetStates.set(snippet.id, enabled);
+                this.renderAppearanceStats(themes, snippets.map(item => previewSnippetStates.has(item.id)
+                    ? { ...item, enabled: previewSnippetStates.get(item.id) === true } : item));
+            }, () => {
+                toggle.setValue(snippet.enabled).setDisabled(false); paintSnippetCardState(snippet.enabled);
+                previewSnippetStates.delete(snippet.id);
+                this.renderAppearanceStats(themes, snippets.map(item => previewSnippetStates.has(item.id)
+                    ? { ...item, enabled: previewSnippetStates.get(item.id) === true } : item));
+            });
 
             const openDirBtn = new ButtonComponent(itemEl.controlEl);
             openDirBtn.setIcon("folder-open");
@@ -6310,6 +6364,7 @@ export class ManagerModal extends Modal {
             });
         }
         }
+        this.refreshConfigConflict();
     }
 
     private showHiddenPanel() {
@@ -7283,6 +7338,7 @@ export class ManagerModal extends Modal {
         this.ribbonPage.syncRibbonItems();
         if (!this.isRenderCurrent(renderGeneration, "ribbon")) return;
         this.ribbonPage.display(page, false);
+        this.refreshConfigConflict();
     }
 
     private showTroubleshootPanel() {
@@ -8659,6 +8715,7 @@ export class ManagerModal extends Modal {
     private showDevicePanel(): void {
         if (!this.devicePanel) this.devicePanel = new DevicePanel(this.manager);
         this.devicePanel.render(this.pageEl);
+        this.refreshConfigConflict();
     }
 
     /** 五栏共用的设备作用域选择器；Shared scope selector for the five scoped pages. */
@@ -8669,6 +8726,25 @@ export class ManagerModal extends Modal {
             this.deviceScopeBars.set(page, bar);
         }
         bar.render(container, page, inline);
+    }
+
+    /** Scope paths follow the rendered preset, never a positional array index. / 路径绑定当前预设，不依赖数组位置。 */
+    private markAppearanceConflictRow(row: HTMLElement, path: string[], themeName?: string): void {
+        const scope = this.manager.devices?.selectedScope('themes');
+        if (!scope) return;
+        const sectionId = `preset:${scope.type}:${scope.presetId}`;
+        // Theme selection is one scalar: only its two candidates own that comparison. / 主题选择是单值，仅候选主题承载该差异。
+        if (themeName !== undefined) {
+            const section = this.manager.configProtection?.conflictChoices?.sections.find(section => section.id === sectionId);
+            const names = [section?.local, section?.incoming].flatMap(value => {
+                const appearance: unknown = value && typeof value === 'object' ? Reflect.get(value, 'appearance') : undefined;
+                const theme: unknown = appearance && typeof appearance === 'object' ? Reflect.get(appearance, 'theme') : undefined;
+                return typeof theme === 'string' ? [theme] : [];
+            });
+            if (themeName !== this.getScopedThemeName() && !names.includes(themeName)) return;
+        }
+        row.setAttribute('data-bpm-conflict-section', sectionId);
+        row.setAttribute('data-bpm-conflict-path', JSON.stringify(path));
     }
 
     private enterScopePage(page: ScopePage): void {
@@ -8830,8 +8906,7 @@ export class ManagerModal extends Modal {
             this.describeFeatureDifference(tab, Boolean(item && differences.has(this.conflictFeaturePage(item.page))));
         });
         const changedLabels = items.filter(item => differences.has(this.conflictFeaturePage(item.page))).map(item => item.label);
-        for (const item of items) this.pageTabBar?.setOptionLabel(item.page, differences.has(this.conflictFeaturePage(item.page))
-            ? `${item.label} · ${protectionText(this.manager, 'differences')}` : item.label);
+        for (const item of items) this.pageTabBar?.setOptionLabel(item.page, item.label);
         if (this.pageTabBar) this.describeFeatureDifference(this.pageTabBar.trigger, changedLabels.length > 0, changedLabels.join(' · '));
         this.modalEl.querySelectorAll<HTMLElement>('.manager-mobile-page-switch').forEach(button =>
             this.describeFeatureDifference(button, changedLabels.length > 0, changedLabels.join(' · ')));
@@ -8840,24 +8915,11 @@ export class ManagerModal extends Modal {
             this.describeFeatureDifference(button, hiddenDifferences.length > 0));
     }
 
-    /** 差异保留文字说明，警告图标只放通知区域；Describe differences in text; the notice owns the warning glyph. */
+    /** 差异只用警告色下边框标示，文字说明留给 title 与 aria-label。
+     * Mark differences with a warning underline; keep the description in title/aria-label. */
     private describeFeatureDifference(control: HTMLElement, changed: boolean, details?: string): void {
-        if (!changed) {
-            for (const [attribute, key] of [['title', 'conflictNavTitle'], ['aria-label', 'conflictNavAria']] as const) {
-                const original = control.dataset[key];
-                if (original === undefined) continue;
-                if (original) control.setAttribute(attribute, original);
-                else control.removeAttribute(attribute);
-                delete control.dataset[key];
-            }
-            return;
-        }
-        control.dataset.conflictNavTitle ??= control.getAttribute('title') ?? '';
-        control.dataset.conflictNavAria ??= control.getAttribute('aria-label') ?? control.dataset.label ?? '';
-        const message = `${protectionText(this.manager, 'featureDifferences')}${details ? `: ${details}` : ''}`;
-        const title = control.dataset.conflictNavTitle;
-        control.setAttribute('title', `${title ? `${title} · ` : ''}${message}`);
-        control.setAttribute('aria-label', `${control.dataset.conflictNavAria} · ${message}`);
+        describeFeatureConflict(control, changed,
+            protectionText(this.manager, 'featureDifferences'), details);
     }
 
     public refreshSettingsSaveState(): void {
@@ -8887,12 +8949,13 @@ export class ManagerModal extends Modal {
 
     public focusConfigConflict(): void { this.manager.openConfigConflict(); }
 
-    private previewConflictPlugin(row: HTMLElement, value: unknown): void {
-        if (!value || typeof value !== 'object' || typeof Reflect.get(value, 'enabled') !== 'boolean') return;
+    private previewConflictPlugin(row: HTMLElement, value: unknown, fields: readonly string[]): void {
         const id = row.getAttribute('data-plugin-id') ?? '';
         const controller = this.pluginCardControllers.get(id);
-        if (!controller || controller.cardEl !== row || id === this.manager.manifest.id) return;
-        const enabled = Reflect.get(value, 'enabled') === true;
+        const plugin = this.getManagerPlugin(id);
+        if (!controller || controller.cardEl !== row || !plugin || id === this.manager.manifest.id) return;
+        const preview = value && typeof value === 'object' ? value as Record<string, unknown> : undefined;
+        const enabled = typeof preview?.enabled === 'boolean' ? preview.enabled : this.isPluginEnabledForDisplay(id, plugin);
         if (controller.toggleSwitch?.getValue() !== enabled) controller.syncToggleValue?.(enabled);
         row.toggleClass('is-enabled', enabled);
         row.toggleClass('is-disabled', !enabled);
@@ -8900,6 +8963,50 @@ export class ManagerModal extends Modal {
         if (controller.statusChip.textContent !== label) controller.statusChip.setText(label);
         controller.statusChip.toggleClass('is-enabled', enabled);
         controller.statusChip.toggleClass('is-disabled', !enabled);
+
+        // Preview in the existing card layout. Temporary labels have no edit handlers.
+        row.querySelectorAll('.bpm-conflict-card-preview').forEach(element => element.remove());
+        row.querySelectorAll('.bpm-conflict-card-original').forEach(element => element.removeClass('bpm-conflict-card-original'));
+        if (!preview) return;
+        const has = (key: string): boolean => fields.length === 0 || fields.includes(key);
+        const note = row.querySelector<HTMLElement>('.manager-plugin-card__note-view');
+        if (has('note')) {
+            note?.addClass('bpm-conflict-card-original');
+            row.querySelector<HTMLElement>('.manager-plugin-card__content')?.createDiv({
+                cls: 'manager-plugin-card__note-view bpm-conflict-card-preview',
+                text: typeof preview.note === 'string' && preview.note ? preview.note : protectionText(this.manager, 'empty'),
+            });
+        }
+        if (has('delay')) {
+            row.querySelector('.manager-item__name-delay')?.addClass('bpm-conflict-card-original');
+            const delay = this.settings.DELAYS.find(item => item.id === preview.delay);
+            if (delay) {
+                const badge = this.createDelayBadge(delay.time);
+                badge.addClass('bpm-conflict-card-preview');
+                row.querySelector('.manager-plugin-card__metadata-row')?.prepend(badge);
+            }
+        }
+        if (has('group')) {
+            row.querySelector('.manager-item__name-group')?.addClass('bpm-conflict-card-original');
+            const group = this.settings.GROUPS.find(item => item.id === preview.group);
+            if (group) {
+                const tag = this.manager.createTag(group.name, group.color, this.settings.GROUP_STYLE);
+                tag.addClass('manager-item__name-group', 'bpm-conflict-card-preview');
+                row.querySelector('.manager-plugin-card__title-row')?.prepend(tag);
+            }
+        }
+        if (has('tags') && Array.isArray(preview.tags)) {
+            const tags = row.querySelector<HTMLElement>('.manager-plugin-card__tags');
+            if (!tags) return;
+            for (const child of Array.from(tags.children)) child.addClass('bpm-conflict-card-original');
+            const tagIds = new Set(preview.tags.filter((tag): tag is string => typeof tag === 'string'));
+            for (const tag of this.settings.TAGS.filter(item => tagIds.has(item.id))) {
+                if (this.settings.HIDE_BPM_TAG && [BPM_TAG_ID, BPM_IGNORE_TAG].includes(tag.id)) continue;
+                const badge = this.manager.createTag(tag.name, tag.color, this.settings.TAG_STYLE);
+                badge.addClass('bpm-conflict-card-preview');
+                tags.appendChild(badge);
+            }
+        }
     }
 
     public onOpen(): void {
@@ -8908,7 +9015,7 @@ export class ManagerModal extends Modal {
         this.richTooltips = new RichTooltips(this.modalEl);
         this.allowAutomaticSaveOnClose = true;
         this.manager.beginSettingsEditing(this);
-        this.itemMarkers = new ConfigItemMarkers(this.manager, this.modalEl, (row, value) => this.previewConflictPlugin(row, value));
+        this.itemMarkers = new ConfigItemMarkers(this.manager, this.modalEl, (row, value, fields) => this.previewConflictPlugin(row, value, fields));
         this.conflictObserver = new MutationObserver(() => {
             if (!this.manager.configProtection?.protection.conflict || this.conflictMarkerFrame !== undefined) return;
             const view = this.modalEl.ownerDocument.defaultView;

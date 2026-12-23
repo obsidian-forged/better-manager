@@ -60,6 +60,8 @@ function rebaseBackground(baseline: unknown, previous: unknown, next: unknown): 
     return result;
 }
 
+class ConfigObservationCancelled extends Error {}
+
 export class ConfigConflictPaused extends Error {
     constructor() { super('BPM configuration writes are paused until the conflict is resolved'); }
 }
@@ -309,19 +311,56 @@ export class ConfigProtection {
 
     /** 采用共享文件中的最新版本，并清掉基于旧版本的自动草稿。
      * Adopt a newer shared snapshot and drop automatic state derived from the old head. */
-    private async adoptShared(disk: ConfigSnapshot): Promise<void> {
+    private async adoptShared(disk: ConfigSnapshot, current: () => boolean = () => true, adopted?: () => void): Promise<boolean> {
         const previousHead = this.head;
-        if (this.draft?.userEdited) {
-            if (this.io.backupDraft) await this.io.backupDraft(clone(this.draft));
-            else {
-                const id = await this.hash(settingsFingerprint(this.draft));
-                await this.io.preserveConflict({ id, reason: 'concurrent', base: previousHead, local: clone(this.draft.value), incoming: disk, localFiles: clone(this.draft.files) });
-                await this.io.clearConflict?.();
+        const previousDraft = this.draft && clone(this.draft);
+        const previousConflict = this.conflictValue && clone(this.conflictValue);
+        let headTouched = false, draftTouched = false, conflictTouched = false;
+        const ensureCurrent = () => { if (!current()) throw new ConfigObservationCancelled(); };
+        try {
+            ensureCurrent();
+            if (previousDraft?.userEdited) {
+                if (this.io.backupDraft) await this.io.backupDraft(previousDraft);
+                else {
+                    const id = await this.hash(settingsFingerprint(previousDraft));
+                    ensureCurrent();
+                    conflictTouched = true;
+                    await this.io.preserveConflict({ id, reason: 'concurrent', base: previousHead,
+                        local: clone(previousDraft.value), incoming: disk, localFiles: clone(previousDraft.files) });
+                    ensureCurrent();
+                    await this.io.clearConflict?.();
+                }
+                ensureCurrent();
             }
+            headTouched = true;
+            await this.io.writeHead(disk);
+            ensureCurrent();
+            if (previousConflict) {
+                conflictTouched = true;
+                await this.io.clearConflict?.();
+                ensureCurrent();
+            }
+            if (previousDraft) {
+                draftTouched = true;
+                await this.io.removeDraft();
+                ensureCurrent();
+            }
+        } catch (error) {
+            // 新编辑可能在私有写入期间到达；还原缓存后再放行后续保存。
+            // Restore private state before releasing a queued save that arrived during adoption.
+            try {
+                if (headTouched) await this.io.writeHead(previousHead);
+                if (draftTouched && previousDraft) await this.io.writeDraft(previousDraft);
+                if (conflictTouched) {
+                    if (previousConflict) await this.io.preserveConflict(previousConflict);
+                    else await this.io.clearConflict?.();
+                }
+            } catch (restoreError) {
+                throw new AggregateError([error, restoreError], 'The refreshed configuration cache could not be restored. Check available storage before saving again.');
+            }
+            if (error instanceof ConfigObservationCancelled) return false;
+            throw error;
         }
-        await this.io.writeHead(disk);
-        if (this.conflictValue) await this.io.clearConflict?.();
-        if (this.draft) await this.io.removeDraft();
         this.head = disk; this.openingHead = disk; this.baseline = clone(disk.value);
         this.draft = undefined;
         this.lastDraft = '';
@@ -332,7 +371,9 @@ export class ConfigProtection {
         this.resolution = undefined;
         this.incoming = undefined;
         for (const key of Object.keys(this.stagedFiles)) delete this.stagedFiles[key];
+        adopted?.();
         this.changed();
+        return true;
     }
 
     /**
@@ -341,12 +382,14 @@ export class ConfigProtection {
      * One decision for a shared change: follow the newest shared revision when this device has no
      * user edits, and pause for an explicit choice only when it does.
      */
-    async observeShared(disk: ConfigSnapshot, local: ConfigRecord): Promise<'same' | 'adopted' | 'conflict'> {
+    async observeShared(disk: ConfigSnapshot, local: ConfigRecord, current: () => boolean = () => true,
+        adopted?: () => void): Promise<'same' | 'adopted' | 'conflict' | 'busy'> {
+        if (!current()) return 'busy';
         if (disk.id === this.head.id) return 'same';
         const ordered = this.autoKeepNewest() ? timestampOrder(this.draft?.userEdited ? this.draft.editedAt : (this.head.revision?.editedAt ?? editTime(this.head.value)), (disk.revision?.editedAt ?? editTime(disk.value))) : undefined;
         if (ordered !== undefined) {
             if (ordered > 0) return 'same';
-            await this.adoptShared(disk); return 'adopted';
+            return await this.adoptShared(disk, current, adopted) ? 'adopted' : 'busy';
         }
         const relation = compareConfig(this.head, disk);
         // 旧版本回放不追回；下一次显式保存会修复。A stale replay never rolls the head back.
@@ -373,8 +416,7 @@ export class ConfigProtection {
             return 'conflict';
         }
         if (!this.autoKeepNewest()) { await this.pause(disk, local, 'concurrent'); return 'conflict'; }
-        await this.adoptShared(disk);
-        return 'adopted';
+        return await this.adoptShared(disk, current, adopted) ? 'adopted' : 'busy';
     }
 
     private async pause(incoming: ConfigSnapshot, local: ConfigRecord, reason: ConfigConflict['reason'],

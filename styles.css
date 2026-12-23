@@ -12085,12 +12085,16 @@ body.is-phone .manager-container.manager-container--main.manager-container--mobi
     height: 18px;
     margin: 0;
     border-radius: 999px;
+    /* Reset Obsidian 1.16+ native thumb translate so only the fixed track offsets apply. */
+    /* 重置新版 Obsidian 原生滑块的 translate，避免与本组件的固定轨道偏移叠加。 */
+    translate: none;
     transform: translateX(0);
     background: var(--background-primary);
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
 }
 
 .modal.manager-taxonomy-editor.manager-tag-editor .checkbox-container.manager-tag-editor__toggle.is-enabled::after {
+    translate: none;
     transform: translateX(16px);
 }
 
@@ -13901,11 +13905,11 @@ body .manager-container .manager-toolbar__tabs .manager-toolbar__tab[data-state=
     margin: 0;
 }
 
-.manager-toolbar--labels-hidden .manager-toolbar__tab:not(.manager-toolbar__tab--label-preview) .manager-toolbar__tab-label {
+.manager-toolbar--labels-hidden .manager-toolbar__tab:not(.manager-toolbar__tab--label-preview):not(.bpm-has-feature-conflict) .manager-toolbar__tab-label {
     display: none;
 }
 
-.manager-toolbar--labels-active .manager-toolbar__tab:not(.manager-toolbar__tab--label-preview):not(.is-active):not([aria-selected="true"]):not([data-state="active"]) .manager-toolbar__tab-label {
+.manager-toolbar--labels-active .manager-toolbar__tab:not(.manager-toolbar__tab--label-preview):not(.bpm-has-feature-conflict):not(.is-active):not([aria-selected="true"]):not([data-state="active"]) .manager-toolbar__tab-label {
     display: none;
 }
 
@@ -14088,7 +14092,7 @@ body.is-phone .manager-container.manager-container--main.manager-container--mobi
     max-width: 100%;
     gap: var(--size-4-1);
 }
-.manager-personalize .manager-personalize__tools .setting-item-control > button.manager-personalize__tool {
+.manager-personalize .manager-personalize__tools .setting-item-control button.manager-personalize__tool {
     display: inline-flex;
     flex: 0 0 auto;
     align-items: center;
@@ -14154,9 +14158,9 @@ body.is-mobile .bpm-rollback-opt-in > .setting-item-control > button {
     white-space: normal;
     overflow-wrap: anywhere;
 }
-.manager-personalize .manager-personalize__tools .setting-item-control > button.manager-personalize__tool:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+.manager-personalize .manager-personalize__tools .setting-item-control button.manager-personalize__tool:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
 body .manager-personalize .manager-personalize__feature.is-active,
-.manager-personalize .manager-personalize__tools .setting-item-control > button.manager-personalize__tool.is-active {
+.manager-personalize .manager-personalize__tools .setting-item-control button.manager-personalize__tool.is-active {
     border-color: color-mix(in srgb, var(--interactive-accent) 45%, var(--bpm-border));
     background: color-mix(in srgb, var(--interactive-accent) 14%, var(--background-primary));
     color: var(--text-accent);
@@ -14972,6 +14976,9 @@ button.manager-setting-search__result:hover { background: var(--background-modif
 }
 
 .manager-container:not(.manager-container--mobile) .manager-plugin-card__actions .checkbox-container {
+    /* Keep the wider track aligned with Obsidian 1.16+ thumb positioning; older versions ignore the variable. */
+    /* 保持 40px 轨道与新版 Obsidian 滑块定位一致；旧版本忽略该变量，沿用固定宽度。 */
+    --toggle-width: 40px;
     flex: 0 0 40px;
     width: 40px;
     min-width: 40px;
@@ -15455,22 +15462,6 @@ body.is-tablet :is(.manager-container--mobile, .ribbon-manager-modal) .ribbon-ma
 .bpm-config-conflict__section-label .bpm-config-conflict__section-title { flex: none; }
 .bpm-config-conflict__section-desc { color: var(--text-muted); font-size: var(--font-ui-smaller); overflow-wrap: anywhere; }
 .bpm-config-conflict__choices { display: inline-flex; flex: 0 0 auto; max-width: 100%; flex-wrap: wrap; gap: var(--size-4-1); }
-.bpm-config-conflict__tools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--size-4-2); }
-.bpm-config-conflict__tools:empty { display: none; }
-.bpm-config-conflict-modal .bpm-config-conflict button.bpm-config-conflict__diff-toggle {
-    display: inline-flex; align-items: center; justify-content: center; gap: var(--size-4-1);
-    min-height: var(--bpm-conflict-control-size); margin: 0; padding: var(--size-4-1) var(--size-4-2);
-    border: var(--border-width) solid var(--background-modifier-border); border-radius: 999px;
-    background: transparent; color: var(--text-muted); box-shadow: none; font-size: var(--font-ui-small);
-}
-.bpm-config-conflict-modal .bpm-config-conflict button.bpm-config-conflict__diff-toggle:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
-.bpm-config-conflict__diff-icon, .bpm-config-conflict__diff-label { display: inline-flex; align-items: center; }
-.bpm-config-conflict__diff-icon svg { width: var(--icon-size); height: var(--icon-size); }
-.bpm-config-conflict__differences { display: none; flex: 1 1 100%; flex-direction: column; gap: var(--size-2-1); width: 100%; min-width: 0; margin-top: var(--size-2-1); padding: var(--size-4-1) var(--size-4-2); border-radius: var(--radius-s); background: var(--background-secondary); }
-.bpm-config-conflict.show-differences .bpm-config-conflict__differences { display: flex; }
-.bpm-config-conflict__difference-head { color: var(--text-muted); font-size: var(--font-ui-smaller); }
-.bpm-config-conflict__difference-path { min-width: 0; overflow-wrap: anywhere; font-size: var(--font-ui-smaller); color: var(--text-muted); padding-block: 1px; }
-.bpm-config-conflict__difference-empty { font-size: var(--font-ui-smaller); color: var(--text-muted); }
 .bpm-config-conflict__choice--local { --bpm-conflict-color: var(--color-blue); }
 .bpm-config-conflict__choice--incoming { --bpm-conflict-color: var(--color-purple); }
 .bpm-config-conflict__choice--save { --bpm-conflict-color: var(--interactive-accent); }
@@ -15524,7 +15515,6 @@ body.is-mobile .bpm-config-conflict-modal { --bpm-conflict-control-size: var(--b
 }
 .manager-sync-notice.is-active:hover { background: var(--background-modifier-hover); }
 .manager-sync-notice.is-active:focus-visible { outline: var(--border-width) solid var(--interactive-accent); outline-offset: var(--size-2-1); }
-.manager-container .bpm-has-item-conflict { border-color: var(--text-warning); }
 .manager-container .bpm-item-conflict {
     display: inline-flex;
     align-items: center;
@@ -15546,7 +15536,6 @@ body.is-mobile .bpm-config-conflict-modal { --bpm-conflict-control-size: var(--b
 .manager-container .bpm-item-conflict[data-source=incoming] { color: var(--color-purple); border-color: var(--color-purple); }
 .manager-container .bpm-has-item-pending { border-color: var(--interactive-accent); }
 .manager-container .bpm-item-pending { color: var(--interactive-accent); border-color: var(--interactive-accent); cursor: default; }
-.manager-container .bpm-item-source,
 .manager-container .bpm-item-pending {
     width: var(--size-4-6);
     height: var(--size-4-6);
@@ -15575,7 +15564,6 @@ body.is-mobile .bpm-config-conflict-modal { --bpm-conflict-control-size: var(--b
     padding-inline: var(--size-4-2);
     border-radius: 999px;
 }
-.manager-container.manager-container--main .manager-plugin-card__actions.setting-item-control > .bpm-item-conflict.bpm-item-source,
 .manager-container.manager-container--main .manager-plugin-card__actions.setting-item-control > .bpm-item-conflict.bpm-item-pending {
     width: var(--size-4-6);
     height: var(--size-4-6);
@@ -15587,36 +15575,16 @@ body.is-mobile .bpm-config-conflict-modal { --bpm-conflict-control-size: var(--b
 }
 .bpm-config-conflict__choice svg { width: var(--icon-size); height: var(--icon-size); }
 .bpm-item-conflict svg { width: var(--icon-size); height: var(--icon-size); }
-.manager-container .bpm-item-source .bpm-item-conflict__icon,
 .manager-container .bpm-item-pending .bpm-item-conflict__icon {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     line-height: 0;
 }
-.manager-container .bpm-item-source svg,
 .manager-container .bpm-item-pending svg {
     width: calc(var(--icon-size) - var(--size-2-2));
     height: calc(var(--icon-size) - var(--size-2-2));
 }
-.manager-container .bpm-has-item-conflict .checkbox-container { outline: var(--border-width) solid var(--text-warning); outline-offset: 2px; }
-.has-config-conflict .manager-overview-controls__device {
-    color: var(--text-warning);
-    border-color: var(--text-warning);
-    animation: bpm-config-conflict-pulse 2.4s ease-in-out infinite;
-}
-.has-config-conflict .manager-overview-controls__device .manager-filter-field__label,
-.has-config-conflict .manager-overview-controls__device .manager-multiselect-filter__trigger {
-    color: var(--text-warning);
-}
-@keyframes bpm-config-conflict-pulse {
-    0%, 100% { box-shadow: 0 0 0 1px var(--text-warning); }
-    50% { box-shadow: 0 0 0 3px transparent; }
-}
-@media (prefers-reduced-motion: reduce) {
-    .has-config-conflict .manager-overview-controls__device { animation: none; box-shadow: 0 0 0 1px var(--text-warning); }
-}
-
 /* 仅桌面端标记：移动设备加斜划线，紧跟版本号 */
 .manager-plugin-card__platform-badge {
     display: inline-flex;
@@ -16419,3 +16387,110 @@ body.is-mobile .modal.manager-catalog .manager-catalog-card__actions > button.cl
 .manager-sync-warning pre { overflow-x: auto; white-space: pre; padding: 12px; background: var(--background-secondary); }
 .manager-sync-warning button { min-height: 32px; min-width: 24px; }
 .manager-sync-warning__provider { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-block: 12px; }
+
+/* Accent tint highlights the affected entry; the warning underline and accessible names carry the state. */
+:is(.manager-container, .manager-setting__container, .bpm-config-conflict-modal, .vertical-tab-content) {
+    --bpm-conflict-tint: var(--background-modifier-hover);
+    --bpm-conflict-tint-strong: var(--background-modifier-active-hover);
+}
+
+@supports (color: color-mix(in oklab, black, white)) {
+    :is(.manager-container, .manager-setting__container, .bpm-config-conflict-modal, .vertical-tab-content) {
+        --bpm-conflict-tint: color-mix(in oklab, var(--interactive-accent) 20%, var(--background-primary));
+        --bpm-conflict-tint-strong: color-mix(in oklab, var(--interactive-accent) 32%, var(--background-primary));
+    }
+}
+
+:is(.manager-container, .manager-setting__container, .vertical-tab-content) .bpm-has-item-conflict {
+    --bpm-unified-item-bg: var(--bpm-conflict-tint);
+    background-color: var(--bpm-conflict-tint);
+    border-color: var(--interactive-accent);
+}
+
+.setting-item.bpm-has-item-conflict:not(.manager-plugin-card),
+.ribbon-manager-item.bpm-has-item-conflict {
+    flex-wrap: wrap;
+}
+
+.manager-container .manager-plugin-card.bpm-has-item-conflict {
+    background: var(--bpm-conflict-tint);
+    border-color: var(--interactive-accent);
+    flex-wrap: nowrap;
+}
+
+.manager-plugin-card > .bpm-item-comparison { flex: 0 0 auto; }
+
+:is(.manager-container, .manager-setting__container, .vertical-tab-content) .bpm-has-feature-conflict,
+:is(.manager-container, .manager-setting__container) :is(.manager-setting__tabs, .manager-toolbar__tabs, .manager-appearance-tabs) > button:is(.bpm-has-feature-conflict, .bpm-has-feature-conflict[aria-selected="true"]) {
+    background: var(--bpm-conflict-tint-strong);
+    color: var(--text-normal);
+    box-shadow: inset 0 -2px var(--text-warning);
+}
+
+.manager-container .manager-toolbar__tabs > .manager-toolbar__tab.bpm-has-feature-conflict .manager-toolbar__tab-label {
+    display: inline-flex;
+}
+
+.bpm-item-comparison {
+    flex: 0 0 100%;
+    grid-column: 1 / -1;
+    width: 100%;
+    min-width: 0;
+    display: grid;
+    gap: var(--size-4-1);
+}
+
+.bpm-item-comparison__toolbar,
+.bpm-item-comparison__choices {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--size-4-1);
+}
+
+.bpm-item-comparison__toolbar { justify-content: space-between; }
+.bpm-item-comparison__title { color: var(--text-normal); font-weight: var(--font-semibold); }
+
+.bpm-item-comparison button.bpm-inline-source {
+    min-block-size: 24px;
+    min-inline-size: 24px;
+    height: auto;
+    padding: var(--size-2-1) var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background: var(--background-primary);
+    color: var(--text-normal);
+}
+
+.bpm-item-comparison button.bpm-inline-source[aria-pressed="true"] {
+    border-color: var(--interactive-accent);
+    background: var(--bpm-conflict-tint-strong);
+    font-weight: var(--font-semibold);
+    box-shadow: inset 0 -2px var(--interactive-accent);
+}
+
+@media (pointer: coarse) {
+    .bpm-item-comparison button.bpm-inline-source { min-block-size: var(--bpm-ui-touch-size, 44px); }
+}
+
+.manager-personalize .bpm-personalize-conflict-row {
+    display: grid;
+    gap: var(--size-4-1);
+    border-radius: var(--radius-s);
+}
+
+.manager-personalize .bpm-personalize-conflict-row.bpm-has-item-conflict {
+    padding: var(--size-4-1);
+}
+
+.bpm-item-comparison__absent,
+.manager-container .bpm-conflict-card-original { display: none; }
+
+.bpm-conflict-item-absent .bpm-item-comparison__absent { display: inline; }
+.bpm-conflict-preview-removed { opacity: 0.8; }
+
+@media (forced-colors: active) {
+    .bpm-has-item-conflict,
+    .bpm-has-feature-conflict,
+    .bpm-item-comparison button.bpm-inline-source[aria-pressed="true"] { outline: 1px solid Highlight; outline-offset: -1px; }
+}

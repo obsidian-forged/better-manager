@@ -573,22 +573,23 @@ test('explicit Save follows a complete synced revision after its missing file ar
 test('a reviewed remote preset applies only after explicit Save and never on editor close', async () => {
     const adapter=memoryAdapter(),{manager,settings}=await fixture({adapter});settings.DEVICE_MANAGEMENT.enabled=true;
     const path='.obsidian/plugins/self/data.json';adapter.files[path]=JSON.stringify(manager.devices.persistedSettings());await manager.loadSettings();
-    let applications=0,closes=0,rebuilds=0;manager.devices.apply=async options=>{applications++;assert.equal(options.persist,false);};
-    manager.managerModal={modalEl:{isConnected:true},close(){closes++;},refreshRibbonFeatureAvailability(){rebuilds++;}};
+    let applications=0,closes=0,rebuilds=0,redraws=0;const applyRuntime=manager.applyDeviceConfiguration.bind(manager);
+    manager.applyDeviceConfiguration=async options=>{applications++;assert.equal(options.refreshViews,false);return applyRuntime(options);};
+    manager.managerModal={modalEl:{isConnected:true},getCurrentDeviceFilters(){return undefined;},async reloadShowData(){redraws++;},close(){closes++;},refreshRibbonFeatureAvailability(){rebuilds++;}};
     const first={},second={};manager.beginSettingsEditing(first);manager.beginSettingsEditing(second);const remote=JSON.parse(adapter.files[path]);firstOf(remote,'computer').plugins.a.enabled=false;
     adapter.files[path]=JSON.stringify(await remoteChild(manager,remote));manager.onExternalSettingsChange();manager.endSettingsEditing(first);manager.endSettingsEditing(second);await manager.settingsSaveQueue;
     assert.equal(applications,0);assert.equal(await manager.savePendingSettings(),true);
-    assert.equal(applications,1);assert.equal(closes,0);assert.equal(rebuilds,0);
+    assert.equal(applications,1);assert.equal(closes,0);assert.equal(rebuilds,0);assert.equal(redraws,1);
 });
 
 test('saving a reviewed filter-only change does not reload plugin, appearance or Ribbon runtime state', async () => {
     const adapter=memoryAdapter(),{manager,settings}=await fixture({adapter});settings.DEVICE_MANAGEMENT.enabled=true;
     const path='.obsidian/plugins/self/data.json';adapter.files[path]=JSON.stringify(manager.devices.persistedSettings());await manager.loadSettings();
-    let applications=0;manager.devices.apply=async()=>{applications++;};const editor={};manager.beginSettingsEditing(editor);const before=manager.devices.boundRuntimeFingerprint();
+    let applications=0;manager.applyDeviceConfiguration=async()=>{applications++;};const editor={};manager.beginSettingsEditing(editor);const before=manager.devices.boundRuntimeFingerprint();
     const remote=JSON.parse(adapter.files[path]);firstOf(remote,'computer').filters.search='remote search';adapter.files[path]=JSON.stringify(await remoteChild(manager,remote));manager.onExternalSettingsChange();
     manager.endSettingsEditing(editor);await manager.settingsSaveQueue;assert.notEqual(firstOf(manager.settings,'computer').filters.search,'remote search');
     assert.equal(await manager.savePendingSettings(),true);
-    assert.equal(manager.devices.boundRuntimeFingerprint(),before);assert.equal(firstOf(manager.settings,'computer').filters.search,'remote search');assert.equal(applications,0);
+    assert.equal(manager.devices.boundRuntimeFingerprint(),before);assert.equal(firstOf(manager.settings,'computer').filters.search,'remote search');assert.equal(manager.settings.FILTER_SEARCH,'remote search');assert.equal(applications,0);
 });
 
 test('background Ribbon reconciliation preserves views while explicit feature changes can refresh them', async () => {
@@ -1699,4 +1700,160 @@ test('single-machine mode keeps device records in data.json and never writes dev
     await manager.devices.remove('other');
     assert.equal(adapter.files[otherPath], undefined, 'deleting a device also removes its stale record file');
     assert.equal(settings.DEVICE_MANAGEMENT.devices.some(device => device.id === 'other'), false);
+});
+
+// 显式刷新必须落到运行态，不能只重绘；Explicit refresh applies the accepted bound preset.
+test('manual refresh applies an adopted bound preset without saving and remains effective on repeated refresh', async () => {
+    const { manager, settings, calls } = await fixture();
+    settings.DEVICE_MANAGEMENT.enabled = true;
+    const remote = structuredClone(settings);
+    firstOf(remote, 'computer').plugins.a.enabled = false;
+    firstOf(remote, 'computer').plugins.b.enabled = true;
+    firstOf(remote, 'computer').filters.search = 'incoming filter';
+    manager.configProtection.refreshShared = async () => {
+        manager.configProtection.protection = { current: { value: remote } };
+        manager.onSharedConfigAdopted();
+        return 'adopted';
+    };
+    manager.refreshPluginManifests = async options => { assert.equal(options.save, false); return false; };
+    calls.length = 0;
+    assert.equal((await manager.refreshFromDisk()).status, 'refreshed');
+    assert.equal(Boolean(manager.appPlugins.plugins.a), false);
+    assert.equal(Boolean(manager.appPlugins.plugins.b), true);
+    assert.equal(settings.FILTER_SEARCH, 'incoming filter');
+    const appliedCalls = calls.length;
+    assert.equal((await manager.refreshFromDisk()).status, 'refreshed');
+    assert.equal(calls.length, appliedCalls, 'unchanged effective state must not restart native runtime');
+    assert.equal(Boolean(manager.appPlugins.plugins.a), false);
+    assert.equal(Boolean(manager.appPlugins.plugins.b), true);
+    assert.equal(calls.some(call => call[0] === 'save'), false);
+});
+
+test('adopted runtime applies local authorization while preserving foreign preview and session overrides', async () => {
+    const { manager, settings, calls } = await fixture();
+    settings.DEVICE_MANAGEMENT.enabled = true;
+    await manager.devices.selectScope('plugins', keyOf(settings, 'phone'));
+    firstOf(settings, 'phone').plugins.a = { enabled: true, delay: '' };
+    const remote = structuredClone(manager.devices.persistedSettings());
+    firstOf(remote, 'computer').plugins.a.enabled = false;
+    firstOf(remote, 'computer').plugins.b.enabled = true;
+    manager.adoptSettings(remote);
+    manager.devices.reconcileAfterExplicitSave();
+    calls.length = 0;
+    await manager.devices.applyAdoptedConfiguration();
+    assert.equal(Boolean(manager.appPlugins.plugins.a), false);
+    assert.equal(Boolean(manager.appPlugins.plugins.b), true);
+    assert.equal(manager.devices.isProjectingForeign('plugins'), true);
+    assert.equal(settings.Plugins.find(plugin => plugin.id === 'a').enabled, true);
+    assert.equal(manager.devices.persistedSettings().Plugins.find(plugin => plugin.id === 'a').enabled, false);
+    assert.equal(calls.some(call => call[0] === 'save'), false);
+
+    await manager.devices.selectScope('plugins', keyOf(settings, 'computer'));
+    manager.overview.setMode('plugins', 'session');
+    await manager.overview.setPluginState('a', { enabled: true });
+    manager.adoptSettings(remote);
+    manager.devices.reconcileAfterExplicitSave();
+    calls.length = 0;
+    await manager.devices.applyAdoptedConfiguration();
+    assert.equal(Boolean(manager.appPlugins.plugins.a), true);
+    assert.equal(manager.devices.persistedSettings().Plugins.find(plugin => plugin.id === 'a').enabled, false);
+    assert.equal(calls.some(call => call[0] === 'save'), false);
+});
+
+test('filter-only accepted state updates the visible filters without native lifecycle or shared save', async () => {
+    const { manager, settings, calls } = await fixture();
+    settings.DEVICE_MANAGEMENT.enabled = true;
+    firstOf(settings, 'computer').filters.search = 'selected filter';
+    calls.length = 0;
+    await manager.devices.applyAdoptedConfiguration({ runtime: false });
+    assert.equal(settings.FILTER_SEARCH, 'selected filter');
+    assert.deepEqual(calls, []);
+});
+
+for (const status of ['conflict', 'incomplete', 'busy']) {
+    test(`manual refresh reports ${status} without applying or claiming success`, async () => {
+        const { manager, calls } = await fixture();
+        manager.configProtection.refreshShared = async () => status;
+        let manifestReads = 0;
+        manager.refreshPluginManifests = async () => { manifestReads++; return false; };
+        calls.length = 0;
+        assert.deepEqual(await manager.refreshFromDisk(), { status });
+        assert.equal(manifestReads, status === 'busy' ? 0 : 1);
+        assert.deepEqual(calls, []);
+    });
+}
+
+test('manual refresh reports unchanged when neither configuration nor manifest changed', async () => {
+    const { manager } = await fixture();
+    manager.configProtection.refreshShared = async () => 'same';
+    manager.refreshPluginManifests = async () => false;
+    assert.deepEqual(await manager.refreshFromDisk(), { status: 'unchanged' });
+});
+
+test('standalone manual refresh retains local drafts while refreshing manifest metadata', async () => {
+    const { manager, calls } = await fixture({ localOnly: true });
+    manager.pendingSettingsSnapshot = structuredClone(manager.settings);
+    manager.loadData = async () => { throw new Error('read configuration over a local draft'); };
+    let metadata = 0;
+    manager.refreshPluginManifests = async options => { assert.equal(options.save, false); metadata++; return true; };
+    manager.applyDeviceConfiguration = async () => { throw new Error('applied a pending draft'); };
+    calls.length = 0;
+    assert.deepEqual(await manager.refreshFromDisk(), { status: 'local-changes' });
+    assert.equal(metadata, 1);
+    assert.equal(manager.hasUnsavedSettings, true);
+    assert.equal(calls.some(call => call[0] === 'save'), false);
+});
+
+test('a failed adopted runtime apply stays retryable without staging a shared settings save', async () => {
+    const { manager, settings, calls } = await fixture();
+    settings.DEVICE_MANAGEMENT.enabled = true;
+    firstOf(settings, 'computer').plugins.b.enabled = true;
+    const enable = manager.appPlugins.enablePluginAndSave.bind(manager.appPlugins);
+    let failures = 1;
+    manager.appPlugins.enablePluginAndSave = async id => {
+        if (id === 'b' && failures-- > 0) throw new Error('temporary load failure');
+        return enable(id);
+    };
+    calls.length = 0;
+    await assert.rejects(manager.devices.applyAdoptedConfiguration());
+    assert.equal(Boolean(manager.appPlugins.plugins.b), false);
+    await manager.devices.applyAdoptedConfiguration();
+    assert.equal(Boolean(manager.appPlugins.plugins.b), true);
+    assert.equal(calls.some(call => call[0] === 'save'), false);
+});
+
+test('a refresh with a protected local draft and no new revision only updates metadata', async () => {
+    const { manager } = await fixture();
+    await manager.saveSettings({ captureDevice: false });
+    manager.configProtection.refreshShared = async () => 'same';
+    manager.refreshPluginManifests = async () => true;
+    manager.applyDeviceConfiguration = async () => { throw new Error('applied a local draft'); };
+    assert.deepEqual(await manager.refreshFromDisk(), { status: 'local-changes' });
+});
+
+test('adopting a bound filter while viewing a foreign preset cannot capture stale mounted controls', async () => {
+    const { manager, settings } = await fixture();
+    settings.DEVICE_MANAGEMENT.enabled = true;
+    await manager.devices.selectScope('plugins', keyOf(settings, 'phone'));
+    const remote = structuredClone(manager.devices.persistedSettings());
+    firstOf(remote, 'computer').filters.search = 'new bound filter';
+    const staleControls = structuredClone(firstOf(settings, 'phone').filters);
+    staleControls.search = 'old mounted filter';
+    manager.managerModal = { getCurrentDeviceFilters: () => staleControls, usePersistedFiltersAsSessionFilters() {} };
+    manager.adoptSettings(remote);
+    manager.devices.reconcileAfterExplicitSave();
+    await manager.devices.applyAdoptedConfiguration({ runtime: false });
+    assert.equal(manager.devices.isProjectingForeign('plugins'), true);
+    assert.equal(manager.devices.persistedSettings().FILTER_SEARCH, 'new bound filter');
+    assert.equal(firstOf(settings, 'computer').filters.search, 'new bound filter');
+});
+
+test('an ordinary local settings save does not rebuild the mounted manager surface', async () => {
+    const { manager } = await fixture();
+    let redraws = 0;
+    manager.managerModal = { async reloadShowData() { redraws++; } };
+    manager.settings.RECENT_INSTALL_DAYS = 42;
+    await manager.saveSettings({ captureDevice: false });
+    assert.equal(await manager.savePendingSettings(), true);
+    assert.equal(redraws, 0);
 });

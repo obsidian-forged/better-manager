@@ -7,12 +7,16 @@ const nativeRequire = createRequire(import.meta.url);
 class Element {
     children = [];
     classes = new Set();
+    dataset = {};
     isConnected = true;
     constructor(doc) { this.ownerDocument = doc; }
     createDiv(options = '') { const child = new Element(this.ownerDocument); child.parentElement = this; child.addClass(typeof options === 'string' ? options : options.cls ?? ''); child.textContent = options.text; this.children.push(child); return child; }
     createSpan(options = '') { return this.createDiv(options); }
     setText(value) { this.textContent = value; }
     setAttribute(name, value) { this.attributes ??= {}; this.attributes[name] = value; }
+    getAttribute(name) { return this.attributes?.[name] ?? null; }
+    removeAttribute(name) { if (this.attributes) delete this.attributes[name]; }
+    contains(element) { return element === this || this.children.some(child => child.contains(element)); }
     append(child) { child.parentElement = this; this.children.push(child); }
     prepend(child) { child.parentElement = this; this.children.unshift(child); }
     addClass(...classes) { classes.forEach(cls => this.classes.add(cls)); }
@@ -22,11 +26,12 @@ class Element {
     hasClass(cls) { return this.classes.has(cls); }
     empty() { this.children = []; }
     closest(selector) { return this.hasClass(selector.slice(1)) ? this : this.parentElement?.closest(selector) ?? null; }
-    querySelector(selector) { return this.children.find(child => child.hasClass(selector.slice(1))) ?? this.children.map(child => child.querySelector(selector)).find(Boolean) ?? null; }
+    querySelector(selector) { if (selector.startsWith(':scope > .')) return this.children.find(child => child.hasClass(selector.slice(10))) ?? null; return this.children.find(child => child.hasClass(selector.slice(1))) ?? this.children.map(child => child.querySelector(selector)).find(Boolean) ?? null; }
     querySelectorAll(selector) {
         if (selector === 'button') return this.children.filter(child => child.button);
         const descendants = this.children.flatMap(child => [child, ...child.querySelectorAll('*')]);
         if (selector === '*') return descendants;
+        if (selector === '[data-bpm-setting-page]') return descendants.filter(child => child.getAttribute('data-bpm-setting-page') !== null);
         if (selector === '.manager-setting-navigation > .setting-item-heading > .setting-item-name') return descendants.filter(child => child.hasClass('setting-item-name') && child.parentElement?.hasClass('setting-item-heading') && child.parentElement?.parentElement?.hasClass('manager-setting-navigation'));
         if (selector === '.manager-setting-navigation > .setting-item-heading > .setting-item-control') return descendants.filter(child => child.hasClass('setting-item-control') && child.parentElement?.hasClass('setting-item-heading') && child.parentElement?.parentElement?.hasClass('manager-setting-navigation'));
         if (selector === '.manager-setting-navigation__summary') return descendants.filter(child => child.hasClass('manager-setting-navigation__summary'));
@@ -72,6 +77,24 @@ test('native and BPM settings search index real setting names and descriptions w
         [0, 0, 'Recent install window', 'Days to mark newly installed plugins'],
         [1, 0, 'Toolbar labels', 'Show labels on hover'],
     ]);
+});
+
+test('settings conflict navigation marks matching categories visibly and removes obsolete marks without changing controls', () => {
+    const manager = { register() {}, settings: { LANGUAGE: 'en' }, translator: { t: key => key },
+        configProtection: { conflictChoices: { sections: [{ kind: 'settings', differences: [{ path: ['GROUPS', '@g', 'name'] }] }] } } };
+    const tab = new ManagerSettingTab({}, manager);
+    tab.searchPages = () => [{ key: '设置_分组设置_前缀', label: 'Groups' }, { key: '设置_样式设置_前缀', label: 'Style' }];
+    const groups = tab.containerEl.createDiv(), style = tab.containerEl.createDiv();
+    groups.setAttribute('data-bpm-setting-page', '设置_分组设置_前缀'); style.setAttribute('data-bpm-setting-page', '设置_样式设置_前缀');
+    const input = groups.createDiv('input');
+    tab.syncConflictNavigation(); tab.syncConflictNavigation();
+    assert.equal(groups.hasClass('bpm-has-feature-conflict'), true); assert.equal(style.hasClass('bpm-has-feature-conflict'), false);
+    assert.deepEqual(groups.children, [input]);
+    assert.equal(groups.getAttribute('title'), 'This feature has different settings');
+    assert.equal(groups.getAttribute('aria-label'), 'This feature has different settings');
+    manager.configProtection.conflictChoices.sections = []; tab.syncConflictNavigation();
+    assert.equal(groups.hasClass('bpm-has-feature-conflict'), false); assert.deepEqual(groups.children, [input]);
+    assert.equal(groups.getAttribute('title'), null); assert.equal(groups.getAttribute('aria-label'), null);
 });
 
 test('native definitions mount the live editor on the matching page and legacy display returns to its own root', () => {

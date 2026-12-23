@@ -1,3 +1,4 @@
+import { bindConflictPreview, conflictRow } from '../settings/conflict-row';
 import { ButtonComponent, Menu, Notice, Platform, Setting, setIcon } from 'obsidian';
 import type Manager from '../main';
 import { confirmWithModal } from '../utils';
@@ -39,7 +40,7 @@ export class DevicePanel {
         const page = container.createDiv('manager-vault-share');
         const settings = page.createDiv('manager-vault-card');
         this.renderCardHeader(settings, 'monitor-smartphone', this.t('设备_标题'), this.t('设备_说明'));
-        new Setting(settings).setName(this.t('设备_启用')).setDesc(this.t('设备_启用说明'))
+        conflictRow(new Setting(settings), ['DEVICE_MANAGEMENT', 'enabled']).setName(this.t('设备_启用')).setDesc(this.t('设备_启用说明'))
             .addToggle(toggle => toggle.setValue(this.manager.devices.data.enabled).onChange(value => {
                 void this.action(async () => { await this.manager.devices.setEnabled(value); });
             }));
@@ -125,6 +126,17 @@ export class DevicePanel {
             const row = new Setting(card).setName(preset.name)
                 .setDesc([bound ? this.t('设备_已绑定') : this.t('设备_未绑定'), isDefault ? this.t('设备_默认预设') : ''].filter(Boolean).join(' · '));
             row.settingEl.setAttribute('data-bpm-preset-id', preset.id);
+            const previewName = (value: string): void => {
+                row.setName(value);
+                const input = row.controlEl.querySelector<HTMLInputElement>('input');
+                if (input) input.value = value;
+            };
+            bindConflictPreview(row.settingEl, value => {
+                if (value && typeof value === 'object') {
+                    const title: unknown = Reflect.get(value, 'name');
+                    if (typeof title === 'string') previewName(title);
+                }
+            }, () => previewName(preset.name));
             row.addButton(button => button.setButtonText(this.t(isDefault ? '设备_默认预设' : '设备_设为默认'))
                 .setDisabled(isDefault).onClick(() => { void this.action(() => devices.setDefaultPreset(preset.id)); }));
             row.addText(text => text.setValue(name).setPlaceholder(this.t('通用_名称_文本')).onChange(value => { name = value; }));

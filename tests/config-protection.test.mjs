@@ -333,3 +333,34 @@ test('captured edit time cannot overtake a later remote edit while waiting in a 
     f.state.shared=await createConfigRevision({name:'remote later'},'device-b',[f.initial],{},hash,2000);
     assert.equal((await publish(f)).status,'noop');assert.equal(f.state.shared.value.name,'remote later');
 });
+
+for (const interrupted of ['head', 'draft']) {
+    test(`an edit during private ${interrupted} adoption restores the old recovery state`, async () => {
+        const f = await fixture();
+        f.store.begin(f.value);
+        f.value.discovered = 'automatic migration';
+        await f.store.stage(f.value, true);
+        const beforeHead = copy(f.state.head), beforeDraft = copy(f.state.draft);
+        const remote = await createConfigRevision({ name: 'remote', layout: 'cards' }, 'device-b', [f.initial], {}, hash);
+        let release, entered;
+        const gate = new Promise(resolve => { release = resolve; });
+        const started = new Promise(resolve => { entered = resolve; });
+        const original = interrupted === 'head' ? f.io.writeHead : f.io.removeDraft;
+        let blocked = false, current = true, adopted = 0;
+        if (interrupted === 'head') f.io.writeHead = async value => {
+            await original(value);
+            if (!blocked) { blocked = true; entered(); await gate; }
+        };
+        else f.io.removeDraft = async () => { await original(); entered(); await gate; };
+        const refresh = f.store.observeShared(remote, f.value, () => current, () => { adopted++; });
+        await started;
+        current = false;
+        release();
+        assert.equal(await refresh, 'busy');
+        assert.equal(adopted, 0);
+        assert.deepEqual(f.state.head, beforeHead);
+        assert.deepEqual(f.state.draft, beforeDraft);
+        assert.equal(f.store.current.id, beforeHead.id);
+        assert.equal(f.state.writes, 0);
+    });
+}

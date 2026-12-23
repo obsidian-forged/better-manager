@@ -1,3 +1,4 @@
+import { conflictRow } from '../conflict-row';
 import { DropdownComponent, Setting } from "obsidian";
 import BaseSetting from "../base-setting";
 import { DEFAULT_MAIN_PAGE_ACTION_PLACEMENT, MAIN_PAGE_ACTION_IDS, MainPageActionId, MainPageActionPlacement } from "../data";
@@ -45,7 +46,7 @@ export default class ManagerMainPage extends BaseSetting {
         };
 
         this.actions.forEach((action) => {
-            const setting = new Setting(this.containerEl)
+            const setting = conflictRow(new Setting(this.containerEl), ['MAIN_PAGE_ACTION_PLACEMENT', action.id])
                 .setName(this.manager.translator.t(action.labelKey))
                 .setDesc(this.manager.translator.t(action.descKey));
             setting.setClass("manager-main-page-action-setting");

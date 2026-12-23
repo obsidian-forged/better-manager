@@ -4,12 +4,16 @@ import { configItemChangeIndex, configItemChanged } from './conflict-choices';
 import type { ConfigConflictChoices, ConflictItem } from './conflict-choices';
 import type { ConflictSide } from './conflict-model';
 import { protectionText } from './protection-text';
+import { previewConflictItem, resetConflictPreview } from './conflict-row';
+import { settingsFingerprint } from './session-store';
 
 /** Marks manager items in both states: a pending local change, or a conflict with a source choice.
  * 管理器条目在“未保存”和“冲突”两种状态下都显示标记；冲突标记可切换本机/远端来源。 */
 export class ConfigItemMarkers {
+    private readonly painted = new WeakMap<HTMLElement, string>();
+
     constructor(private readonly manager: Manager, private readonly root: HTMLElement,
-        private readonly previewPlugin: (row: HTMLElement, value: unknown) => void) {}
+        private readonly previewPlugin?: (row: HTMLElement, value: unknown, fields: readonly string[]) => void) {}
 
     apply(): void {
         const session = this.manager.configProtection, choices = session?.conflictChoices;
@@ -21,56 +25,88 @@ export class ConfigItemMarkers {
         const index = pending && session
             ? configItemChangeIndex(session.currentValue(), session.protection.current.value)
             : undefined;
-        this.root.querySelectorAll<HTMLElement>('[data-plugin-id], [data-bpm-preset-id], [data-bpm-setting]').forEach(row => {
+        this.root.querySelectorAll<HTMLElement>('[data-plugin-id], [data-bpm-preset-id], [data-bpm-setting], [data-bpm-conflict-path]').forEach(row => {
             const pluginId = row.getAttribute('data-plugin-id'), preset = row.getAttribute('data-bpm-preset-id');
             const field = row.getAttribute('data-bpm-setting');
-            const target: ConflictItem | undefined = pluginId ? { kind: 'plugin', id: pluginId, presetId }
-                : preset ? { kind: 'preset', id: preset } : field ? { kind: 'field', id: field } : undefined;
+            const path = this.pathItem(row);
+            const target: ConflictItem | undefined = path ?? (pluginId ? { kind: 'plugin', id: pluginId, presetId }
+                : preset ? { kind: 'preset', id: preset } : field ? { kind: 'field', id: field } : undefined);
             const side = target ? choices?.itemSide(target) : undefined;
             const changed = Boolean(index && target && configItemChanged(index, target)) && side === undefined;
             row.toggleClass('bpm-has-item-conflict', side !== undefined);
             row.toggleClass('bpm-has-item-pending', changed);
             const host = row.querySelector<HTMLElement>('.setting-item-control') ?? row;
-            this.applyConflict(row, host, target, side, choices, session);
+            this.applyConflict(row, target, side, choices, session);
             this.applyPending(host, changed);
         });
     }
 
-    private applyConflict(row: HTMLElement, host: HTMLElement, target: ConflictItem | undefined,
+    private pathItem(row: HTMLElement): ConflictItem | undefined {
+        const raw = row.dataset.bpmConflictPath;
+        if (!raw) return;
+        let path: unknown;
+        try { path = JSON.parse(raw); }
+        catch { return; }
+        if (!Array.isArray(path) || path.length === 0 || !path.every((key): key is string => typeof key === 'string')) return;
+        return { kind: 'path', id: row.dataset.bpmConflictSection || 'settings', path };
+    }
+
+    private applyConflict(row: HTMLElement, target: ConflictItem | undefined,
         side: ConflictSide | 'mixed' | undefined, choices: ConfigConflictChoices | undefined,
         session: Manager['configProtection']): void {
-        let button = row.querySelector<HTMLButtonElement>('.bpm-item-source');
-        if (side === undefined || !target || !choices || !session) { button?.remove(); return; }
-        if (!button) {
-            button = host.createEl('button', { cls: 'bpm-item-conflict bpm-item-source', attr: { type: 'button' } });
-            button.createSpan('bpm-item-conflict__icon');
-            let start: { x: number; y: number } | undefined, moved = false;
-            button.addEventListener('pointerdown', event => { start = { x: event.clientX, y: event.clientY }; moved = false; });
-            button.addEventListener('pointermove', event => { if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8) moved = true; });
-            button.addEventListener('pointercancel', () => { moved = true; });
-            button.addEventListener('click', event => {
-                event.stopPropagation();
-                if (moved) { moved = false; return; }
-                void session.toggleConflictItem(target).catch(error => {
-                    if (this.manager.settings.DEBUG) console.error('[BPM] Changing conflict source failed', error);
-                    new Notice(protectionText(this.manager, 'error'));
-                });
-            });
-            const toggle = host.querySelector('.checkbox-container');
-            if (toggle?.parentElement === host) host.insertBefore(button, toggle);
-        } else if (button.parentElement !== host) host.appendChild(button);
-        if (button.dataset.source !== side) {
-            button.dataset.source = side;
-            const text = protectionText(this.manager, side === 'incoming' ? 'shortRemote' : side === 'mixed' ? 'mixed' : 'shortLocal');
-            button.querySelector('.bpm-item-conflict__label')?.remove();
-            const icon = button.querySelector<HTMLElement>('.bpm-item-conflict__icon');
-            if (icon) setIcon(icon, side === 'incoming' ? 'cloud-download' : 'monitor-smartphone');
-            button.setAttribute('aria-label', `${text} · ${protectionText(this.manager, side === 'incoming' ? 'switchLocal' : 'switchRemote')}`);
-            // 圆形图标只留图标，完整标签放在浮动气泡里。The bubble carries the label for the icon-only mark.
-            button.setAttribute('title', text);
-            button.setAttribute('aria-pressed', `${side === 'incoming'}`);
+        let panel = row.querySelector<HTMLElement>(':scope > .bpm-item-comparison');
+        if (side === undefined || !target || !choices || !session) {
+            if (panel) {
+                panel.remove();
+                row.removeClass('bpm-conflict-item-absent');
+                resetConflictPreview(row);
+                if (target?.kind === 'plugin') this.previewPlugin?.(row, undefined, []);
+            }
+            this.painted.delete(row);
+            return;
         }
-        if (target.kind === 'plugin') this.previewPlugin(row, choices.itemValue(target));
+        const identity = JSON.stringify([choices.id, target]);
+        if (panel?.dataset.conflictItem !== identity) {
+            panel?.remove();
+            panel = row.createDiv({ cls: 'bpm-item-comparison', attr: { 'data-conflict-item': identity } });
+            const toolbar = panel.createDiv('bpm-item-comparison__toolbar');
+            toolbar.createSpan({ cls: 'bpm-item-comparison__title', text: protectionText(this.manager, 'conflict') });
+            const sourceButtons = toolbar.createDiv('bpm-item-comparison__choices');
+            const title = row.querySelector('.manager-item__name-title, .setting-item-name')?.textContent?.trim()
+                || row.getAttribute('aria-label') || protectionText(this.manager, 'conflict');
+            for (const source of ['local', 'incoming'] as const) {
+                const label = protectionText(this.manager, source === 'local' ? 'shortLocal' : 'shortRemote');
+                const button = sourceButtons.createEl('button', { cls: 'bpm-inline-source', text: label, attr: {
+                    type: 'button', 'data-source': source, 'aria-label': `${label} · ${title}`,
+                } });
+                button.addEventListener('click', event => {
+                    event.stopPropagation();
+                    if (button.disabled || button.getAttribute('aria-pressed') === 'true') return;
+                    void session.selectConflictItem(target, source, choices.id).catch(error => {
+                        if (this.manager.settings.DEBUG) console.error('[BPM] Changing conflict source failed', error);
+                        new Notice(protectionText(this.manager, 'error'));
+                    });
+                });
+            }
+            panel.createSpan({ cls: 'bpm-item-comparison__absent', text: protectionText(this.manager, 'conflictItemRemoved') });
+        }
+        panel.dataset.source = side;
+        for (const source of ['local', 'incoming'] as const) {
+            const button = panel.querySelector<HTMLButtonElement>(`button[data-source=${source}]`);
+            if (!button) continue;
+            button.disabled = this.manager.isSavingSettings;
+            button.setAttribute('aria-pressed', `${source === side}`);
+        }
+        const value = choices.itemValue(target);
+        row.toggleClass('bpm-conflict-item-absent', value === undefined && target.kind !== 'field');
+        const paint = settingsFingerprint([identity, side, value]);
+        if (this.painted.get(row) === paint) return;
+        this.painted.set(row, paint);
+        previewConflictItem(row, value);
+        if (target.kind === 'plugin') {
+            this.previewPlugin?.(row, value, choices.itemDifferences(target).flatMap(diff => diff.path.slice(-1)));
+        }
+
     }
 
     /** 未保存标记只表示“此条目与上次保存不同”，保存动作仍走顶栏/页内保存按钮。
@@ -97,7 +133,7 @@ export class ConfigItemMarkers {
     }
 
     private applyList(choices: ConfigConflictChoices | undefined, presetId?: string): void {
-        const bar = this.root.querySelector<HTMLElement>('.manager-overview-heading');
+        const bar = this.root.querySelector<HTMLElement>('.manager-overview-heading[data-page=plugins]');
         if (!bar) return;
         const ids = Object.keys(this.manager.appPlugins.manifests);
         const side = choices?.listSide(ids, presetId);
@@ -132,9 +168,10 @@ export class ConfigItemMarkers {
     }
 
     destroy(): void {
-        this.root.querySelectorAll('.bpm-item-conflict').forEach(item => item.remove());
-        this.root.querySelectorAll('.bpm-has-item-conflict, .bpm-has-item-pending').forEach(item => {
-            item.removeClass('bpm-has-item-conflict');
+        this.root.querySelectorAll('.bpm-item-conflict, .bpm-item-comparison').forEach(item => item.remove());
+        this.root.querySelectorAll<HTMLElement>('.bpm-has-item-conflict, .bpm-has-item-pending').forEach(item => {
+            resetConflictPreview(item);
+            item.removeClass('bpm-has-item-conflict', 'bpm-conflict-item-absent');
             item.removeClass('bpm-has-item-pending');
         });
     }

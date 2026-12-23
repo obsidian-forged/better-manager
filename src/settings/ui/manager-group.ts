@@ -1,3 +1,4 @@
+import { bindConflictPreview, conflictRow } from '../conflict-row';
 import { createOrganizationEntry } from '../organization';
 import BaseSetting from "../base-setting";
 import { Notice, setIcon, Setting } from "obsidian";
@@ -81,7 +82,7 @@ export default class ManagerGroup extends BaseSetting {
 
         const list = page.createDiv('manager-taxonomy-setting__list');
         this.manager.settings.GROUPS.forEach((group, index) => {
-            const item = new Setting(list)
+            const item = conflictRow(new Setting(list), ['GROUPS', `@${group.id}`])
             const usageCount = this.getGroupUsageCount(group.id);
             item.settingEl.addClass('manager-setting-group__item')
             item.settingEl.addClass('manager-taxonomy-setting__row');
@@ -95,6 +96,22 @@ export default class ManagerGroup extends BaseSetting {
             tagEl.addClass('manager-taxonomy-setting__preview');
             titleRow.appendChild(tagEl);
             titleRow.createSpan({ cls: 'manager-taxonomy-setting__id', text: group.id });
+            const showEntry = (value: unknown): void => {
+                if (!value || typeof value !== 'object') return;
+                const name: unknown = Reflect.get(value, 'name');
+                const color: unknown = Reflect.get(value, 'color');
+                const picker = item.controlEl.querySelector<HTMLInputElement>('input[type=color]');
+                const text = item.controlEl.querySelector<HTMLInputElement>('input[type=text]');
+                if (typeof name === 'string') {
+                    tagEl.setText(name || group.id);
+                    if (text) text.value = name;
+                }
+                if (typeof color === 'string') {
+                    this.manager.applyTagStyle(tagEl, color, this.settings.GROUP_STYLE);
+                    if (picker) picker.value = color;
+                }
+            };
+            bindConflictPreview(item.settingEl, showEntry, () => showEntry(group));
             const meta = item.descEl.createDiv('manager-taxonomy-setting__meta');
             meta.createSpan({ text: t('设置_分类_插件使用数量', { count: usageCount }) });
             meta.createSpan({ text: `#${index + 1}` });

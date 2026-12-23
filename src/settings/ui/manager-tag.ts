@@ -1,3 +1,4 @@
+import { bindConflictPreview, conflictRow } from '../conflict-row';
 import { createOrganizationEntry } from '../organization';
 import BaseSetting from "../base-setting";
 import { Notice, setIcon, Setting } from "obsidian";
@@ -90,7 +91,7 @@ export default class ManagerTag extends BaseSetting {
             )
         const list = page.createDiv('manager-setting-tag__list manager-taxonomy-setting__list');
         this.manager.settings.TAGS.forEach((tag, index) => {
-            const item = new Setting(list)
+            const item = conflictRow(new Setting(list), ['TAGS', `@${tag.id}`])
             const usageCount = this.getTagUsageCount(tag.id);
             const isPreset = this.isPresetTag(tag.id);
             item.setClass('manager-setting-tag__item')
@@ -109,6 +110,22 @@ export default class ManagerTag extends BaseSetting {
             titleRow.appendChild(tagEl);
             titleRow.createSpan({ cls: 'manager-setting-tag__id manager-taxonomy-setting__id', text: tag.id });
             if (isPreset) titleRow.createSpan({ cls: 'manager-setting-tag__badge manager-taxonomy-setting__badge is-system', text: t('通用_系统_文本') });
+            const showEntry = (value: unknown): void => {
+                if (!value || typeof value !== 'object') return;
+                const name: unknown = Reflect.get(value, 'name');
+                const color: unknown = Reflect.get(value, 'color');
+                const picker = item.controlEl.querySelector<HTMLInputElement>('input[type=color]');
+                const text = item.controlEl.querySelector<HTMLInputElement>('input[type=text]');
+                if (typeof name === 'string') {
+                    tagEl.setText(name || tag.id);
+                    if (text) text.value = name;
+                }
+                if (typeof color === 'string') {
+                    this.manager.applyTagStyle(tagEl, color, this.settings.TAG_STYLE);
+                    if (picker) picker.value = color;
+                }
+            };
+            bindConflictPreview(item.settingEl, showEntry, () => showEntry(tag));
             const meta = item.descEl.createDiv('manager-setting-tag__meta manager-taxonomy-setting__meta');
             meta.createSpan({ text: t('设置_分类_插件使用数量', { count: usageCount }) });
             meta.createSpan({ text: `#${index + 1}` });

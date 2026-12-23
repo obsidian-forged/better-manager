@@ -390,17 +390,20 @@ test('an atomic writer that observes a missing file cancels without falling back
     assert.equal(f.writes.length, 0);
 });
 
-test('an idle local session adopts external changes without writing', async () => {
+test('an idle local session adopts external changes only after an explicit read without writing', async () => {
     const f = await localFixture(), { manager } = f;
     const before = f.writes.length;
+    const previous = manager.settings.RECENT_INSTALL_DAYS;
     f.replaceDisk(disk({ RECENT_INSTALL_DAYS: 55 }));
     manager.onExternalSettingsChange();
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(manager.settings.RECENT_INSTALL_DAYS, previous);
+    await manager.adoptExternalLocalSettings(true);
     assert.equal(manager.settings.RECENT_INSTALL_DAYS, 55);
     assert.equal(f.writes.length, before, 'adoption must not publish a write');
 });
 
-test('an external preset update wins over a skewed local wall-clock timestamp without a write echo', async () => {
+test('an explicitly read external preset update wins over a skewed local wall-clock timestamp without a write echo', async () => {
     const preset = { id: 'computer', name: 'Computer', configured: true, updatedAt: 900,
         plugins: { tasks: { enabled: true, delay: '' } }, ribbon: [], ribbonGroups: [], ribbonEnabled: false,
         filters: {}, appearance: { theme: '', snippets: {} } };
@@ -413,6 +416,8 @@ test('an external preset update wins over a skewed local wall-clock timestamp wi
     f.replaceDisk(remote);
     manager.onExternalSettingsChange();
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(manager.settings.DEVICE_MANAGEMENT.presets.computer[0].updatedAt, 900);
+    await manager.adoptExternalLocalSettings(true);
     const adopted = manager.settings.DEVICE_MANAGEMENT.presets.computer[0];
     assert.equal(adopted.updatedAt, 10);
     assert.equal(adopted.plugins.tasks.enabled, false);
