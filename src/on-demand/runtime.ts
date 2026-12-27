@@ -1,4 +1,4 @@
-import { ButtonComponent, ItemView, Menu, Notice, Platform, WorkspaceLeaf } from 'obsidian';
+import { ButtonComponent, EventRef, ItemView, Menu, Notice, Platform, WorkspaceLeaf } from 'obsidian';
 import type { App } from 'obsidian';
 import type Manager from '../main';
 import { featureEnabled } from '../features';
@@ -23,9 +23,11 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
     readonly app: App;
     private readonly commands: OnDemandCommands;
     private readonly loaded = new Set<string>();
+    private readonly lastActiveAt = new Map<string, number>();
     private readonly loading = new Map<string, Promise<void>>();
     private readonly pending = new Map<string, boolean>();
     private readonly ribbon = new Map<string, HTMLElement>();
+    private readonly triggerEventRefs: EventRef[] = [];
     private settingsModal?: OnDemandSettingsModal;
     private pollTimer?: number;
     private panelSignature = '';
@@ -53,13 +55,23 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
         this.manager.registerView(ON_DEMAND_VIEW, leaf => new OnDemandPanelView(leaf, this));
         this.manager.registerEvent(this.app.workspace.on('file-menu', menu => { this.addMenuEntries(menu); }));
         this.manager.registerEvent(this.app.workspace.on('editor-menu', menu => { this.addMenuEntries(menu); }));
+        const fileOpenRef = this.app.workspace.on('file-open', file => { if (file) this.handleFileOpen(file.name); });
+        const layoutRef = this.app.workspace.on('layout-change', () => { this.handleLayoutChange(); });
+        const activeLeafRef = this.app.workspace.on('active-leaf-change', () => { this.handleLayoutChange(); });
+        this.triggerEventRefs.push(fileOpenRef, layoutRef, activeLeafRef);
+        this.manager.registerEvent(fileOpenRef);
+        this.manager.registerEvent(layoutRef);
+        this.manager.registerEvent(activeLeafRef);
         this.manager.addCommand({ id: 'open-on-demand-panel', name: this.text('openCommand'), callback: () => { this.openPanel(); } });
         await this.commands.initialize();
         if (this.disposed) return;
         this.syncAll();
         if (this.app.workspace.layoutReady) this.ensureView();
         else this.app.workspace.onLayoutReady(() => { if (!this.disposed) this.ensureView(); });
-        this.pollTimer = window.setInterval(() => { this.syncAll(); }, POLL_MS);
+        this.pollTimer = window.setInterval(() => {
+            this.syncAll();
+            this.checkAutoUnload();
+        }, POLL_MS);
     }
 
     configured(id: string): boolean {
@@ -104,6 +116,7 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
         this.commands.beforeLoad(id);
         try {
             await this.ensureLoaded(id);
+            this.lastActiveAt.set(id, Date.now());
             await this.commands.afterLoad(id);
         } catch (error) {
             this.loaded.delete(id);
@@ -113,6 +126,82 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
             }
         }
         this.syncAll();
+    }
+
+    async unloadNow(id: string): Promise<void> {
+        if (this.disposed || !this.configured(id) || !this.isRunning(id)) return;
+        this.loaded.delete(id);
+        this.lastActiveAt.delete(id);
+        await this.sleep(id, false);
+        this.syncAll();
+    }
+
+    async setTriggers(id: string, fileTriggers: string[], viewTriggers: string[]): Promise<void> {
+        if (this.disposed || id === this.manager.manifest.id) return;
+        const value = this.normalizedSettings();
+        const nextFiles = { ...(value.fileTriggers ?? {}) };
+        const nextViews = { ...(value.viewTriggers ?? {}) };
+        if (fileTriggers.length > 0) nextFiles[id] = fileTriggers;
+        else delete nextFiles[id];
+        if (viewTriggers.length > 0) nextViews[id] = viewTriggers;
+        else delete nextViews[id];
+        this.manager.settings.ON_DEMAND = { ...value, fileTriggers: nextFiles, viewTriggers: nextViews };
+        await this.manager.saveSettings({ captureDevice: false });
+    }
+
+    private handleFileOpen(fileName: string): void {
+        if (this.disposed || !fileName) return;
+        const lower = fileName.toLowerCase();
+        const triggers = this.manager.settings.ON_DEMAND?.fileTriggers;
+        if (!triggers) return;
+        for (const [id, suffixes] of Object.entries(triggers)) {
+            if (!Array.isArray(suffixes) || suffixes.length === 0) continue;
+            if (!this.authorized(id)) continue;
+            const matched = suffixes.some(suffix => {
+                const s = suffix.trim().toLowerCase();
+                return s.length > 0 && lower.endsWith(s);
+            });
+            if (!matched) continue;
+            this.lastActiveAt.set(id, Date.now());
+            if (!this.isRunning(id)) void this.loadNow(id);
+        }
+    }
+
+    private handleLayoutChange(): void {
+        if (this.disposed) return;
+        const triggers = this.manager.settings.ON_DEMAND?.viewTriggers;
+        if (!triggers) return;
+        const activeTypes = new Set<string>();
+        this.app.workspace.iterateAllLeaves(leaf => {
+            const viewType = leaf.getViewState()?.type;
+            if (viewType) activeTypes.add(viewType.toLowerCase());
+        });
+        for (const [id, viewTypes] of Object.entries(triggers)) {
+            if (!Array.isArray(viewTypes) || viewTypes.length === 0) continue;
+            if (!this.authorized(id)) continue;
+            const matched = viewTypes.some(vt => {
+                const v = vt.trim().toLowerCase();
+                return v.length > 0 && activeTypes.has(v);
+            });
+            if (!matched) continue;
+            this.lastActiveAt.set(id, Date.now());
+            if (!this.isRunning(id)) void this.loadNow(id);
+        }
+    }
+
+    private checkAutoUnload(): void {
+        if (this.disposed) return;
+        const minutes = this.manager.settings.ON_DEMAND?.autoUnloadMinutes ?? 0;
+        if (minutes <= 0) return;
+        const threshold = minutes * 60_000;
+        const now = Date.now();
+        for (const id of Array.from(this.loaded)) {
+            if (!this.configured(id) || !this.isRunning(id)) continue;
+            const last = this.lastActiveAt.get(id) ?? now;
+            if (now - last >= threshold) {
+                void this.unloadNow(id);
+            }
+        }
     }
 
     async configure(id: string, onDemand: boolean): Promise<void> {
@@ -171,6 +260,8 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
                 authorized: this.recordEnabled(manifest.id) && this.canUse(manifest.id),
                 running: this.isRunning(manifest.id),
                 commands: this.commands.count(manifest.id),
+                fileTriggers: this.manager.settings.ON_DEMAND?.fileTriggers?.[manifest.id] ?? [],
+                viewTriggers: this.manager.settings.ON_DEMAND?.viewTriggers?.[manifest.id] ?? [],
             });
         }
         return entries.sort((left, right) => left.name.localeCompare(right.name));
@@ -178,11 +269,15 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
 
     options(): EntryOptions {
         const value = this.manager.settings.ON_DEMAND;
-        return {
+        const result: EntryOptions = {
             ribbon: value?.ribbon !== false,
             views: value?.views !== false,
             menus: value?.menus !== false,
         };
+        if (typeof value?.autoUnloadMinutes === 'number' && value.autoUnloadMinutes > 0) {
+            result.autoUnloadMinutes = value.autoUnloadMinutes;
+        }
+        return result;
     }
 
     language(): string {
@@ -214,6 +309,8 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
         this.disposed = true;
         if (this.pollTimer !== undefined) window.clearInterval(this.pollTimer);
         this.pollTimer = undefined;
+        for (const ref of this.triggerEventRefs) this.app.workspace.offref?.(ref);
+        this.triggerEventRefs.length = 0;
         for (const element of this.ribbon.values()) this.removeRibbonIcon(element);
         this.ribbon.clear();
         this.commands.dispose();

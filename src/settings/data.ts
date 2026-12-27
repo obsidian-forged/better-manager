@@ -37,6 +37,25 @@ export interface OnDemandSettings {
     ribbon: boolean;
     views: boolean;
     menus: boolean;
+    /** 按文件后缀按需加载：pluginId -> 后缀列表（如 [".excalidraw", ".base"]）。 */
+    fileTriggers?: Record<string, string[]>;
+    /** 按视图类型按需加载：pluginId -> 视图类型列表（如 ["calendar", "excalidraw"]）。 */
+    viewTriggers?: Record<string, string[]>;
+    /** 空闲自动卸载分钟数（0 表示关闭）。 */
+    autoUnloadMinutes?: number;
+}
+
+/** 项目文件夹与插件组/插件的绑定规则（#65）。 */
+export interface ProjectPluginBinding {
+    id: string;
+    folder: string;
+    groupId?: string;
+    pluginIds?: string[];
+}
+
+export interface ProjectPluginSettings {
+    enabled: boolean;
+    bindings: ProjectPluginBinding[];
 }
 
 /** 顶栏功能项标签显示模式。 */
@@ -137,6 +156,7 @@ export interface ManagerSettings {
     DELAY: boolean;
     /** 按需加载插件与界面入口；随配置同步。 */
     ON_DEMAND: OnDemandSettings;
+    PROJECT_PLUGINS?: ProjectPluginSettings;
     /** 延迟启动时是否显示倒计时提示；默认关闭，且延迟启动关闭时不显示。 */
     DELAY_WAIT_MESSAGE: boolean;
     /** 倒计时提示的自定义信息；留空使用默认文案，可写 {seconds}。 */
@@ -330,6 +350,7 @@ export const DEFAULT_SETTINGS: ManagerSettings = {
     CENTER: false,
     DELAY: false,
     ON_DEMAND: { plugins: [], ribbon: true, views: true, menus: true },
+    PROJECT_PLUGINS: { enabled: false, bindings: [] },
     DELAY_WAIT_MESSAGE: false,
     DELAY_WAIT_MESSAGE_TEXT: "",
     DELAY_WAIT_MESSAGE_EXTRA_SECONDS: 0,

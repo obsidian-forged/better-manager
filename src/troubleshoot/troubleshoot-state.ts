@@ -9,6 +9,9 @@ export interface TroubleshootState {
     /** 原始启用的插件列表（用于最后恢复） */
     originalEnabledPlugins: string[];
 
+    /** 排查期间保持开启的插件（不参与二分禁用） */
+    pinnedPlugins?: string[];
+
     /** 当前阶段 */
     phase: 'confirm' | 'find-first' | 'find-second' | 'done';
 
@@ -112,6 +115,7 @@ export function cloneState(state: TroubleshootState): TroubleshootState {
     return {
         ...state,
         originalEnabledPlugins: [...state.originalEnabledPlugins],
+        pinnedPlugins: state.pinnedPlugins ? [...state.pinnedPlugins] : undefined,
         suspectPool: [...state.suspectPool],
         clearedPlugins: [...state.clearedPlugins],
         history: state.history.map(item => ({ ...item,

@@ -1,5 +1,6 @@
 import type Manager from './main';
 import { Platform } from 'obsidian';
+import { BPM_INSTANT_DELAY_ID } from './data/types';
 import { cloneAppearance, DevicePluginState, ScopedAppearance } from './devices/device-presets';
 
 export type OverviewPage = 'plugins' | 'themes';
@@ -88,18 +89,30 @@ export class OverviewState {
         const previous = { enabled: record.enabled, delay: record.delay };
         const next = { ...previous, ...patch };
         // 先完成原生操作再更新记录；Failed native operations leave stored state intact.
-        if (!foreign && patch.enabled !== undefined) {
-            if (next.enabled && Platform.isMobileApp && this.manager.appPlugins.manifests[id]?.isDesktopOnly) {
-                throw new Error(this.manager.translator.t('提示_移动端不支持'));
-            }
+        if (!foreign) {
             const plugins = this.manager.appPlugins;
-            if (this.manager.onDemand?.configured(id)) {
-                await this.manager.onDemand.apply(id, next.enabled);
-            } else if (session || this.manager.settings.DELAY) {
-                if (next.enabled) await plugins.enablePlugin(id);
-                else await plugins.disablePlugin(id);
-            } else if (next.enabled) await plugins.enablePluginAndSave(id);
-            else await plugins.disablePluginAndSave(id);
+            const isOnDemand = Boolean(this.manager.onDemand?.configured(id));
+            const nextInstant = next.delay === BPM_INSTANT_DELAY_ID;
+            const prevInstant = previous.delay === BPM_INSTANT_DELAY_ID;
+            if (patch.enabled !== undefined) {
+                if (next.enabled && Platform.isMobileApp && plugins.manifests[id]?.isDesktopOnly) {
+                    throw new Error(this.manager.translator.t('提示_移动端不支持'));
+                }
+                if (isOnDemand) {
+                    await this.manager.onDemand?.apply(id, next.enabled);
+                } else if (session || (this.manager.settings.DELAY && !nextInstant)) {
+                    if (next.enabled) await plugins.enablePlugin(id);
+                    else await plugins.disablePlugin(id);
+                } else if (next.enabled) await plugins.enablePluginAndSave(id);
+                else await plugins.disablePluginAndSave(id);
+            } else if (!session && this.manager.settings.DELAY && !isOnDemand && next.enabled && nextInstant !== prevInstant) {
+                if (nextInstant) {
+                    await plugins.enablePluginAndSave(id);
+                } else {
+                    await plugins.disablePluginAndSave(id);
+                    await plugins.enablePlugin(id);
+                }
+            }
         }
         if (session) {
             const baselines = this.pluginBaselines.get(scope) ?? new Map<string, DevicePluginState>();

@@ -17,6 +17,7 @@ export class TroubleshootModal {
     private state: TroubleshootState;
     private t: (key: string) => string;
     private lastDescription = '';
+    private selectedPinnedPlugins = new Set<string>();
 
     // 悬浮窗元素
     private containerEl: HTMLElement | null = null;
@@ -194,11 +195,37 @@ export class TroubleshootModal {
         });
 
         // 预计步骤
-        const estimatedSteps = Math.ceil(Math.log2(enabledPlugins.length)) * 2 + 2;
+        const suspectCount = Math.max(1, enabledPlugins.length - this.selectedPinnedPlugins.size);
+        const estimatedSteps = Math.ceil(Math.log2(suspectCount)) * 2 + 2;
         this.contentEl.createEl('p', {
             text: `${this.t('排查_预计步骤_文本')}: ~${estimatedSteps}`,
             cls: 'troubleshoot-info'
         });
+
+        // 可选：选择排查期间保持开启的插件
+        if (enabledPlugins.length > 0) {
+            const pinSection = this.contentEl.createEl('details', { cls: 'troubleshoot-pin-section' });
+            pinSection.createEl('summary', {
+                text: `${this.t('排查_保持开启_标题')} (${this.selectedPinnedPlugins.size})`,
+            });
+            pinSection.createEl('p', {
+                text: this.t('排查_保持开启_说明'),
+                cls: 'troubleshoot-desc',
+            });
+            const listEl = pinSection.createDiv('troubleshoot-pin-list');
+            for (const pluginId of enabledPlugins) {
+                const row = listEl.createEl('label', { cls: 'troubleshoot-pin-item' });
+                const checkbox = row.createEl('input', { type: 'checkbox' });
+                checkbox.checked = this.selectedPinnedPlugins.has(pluginId);
+                checkbox.addEventListener('change', () => {
+                    if (checkbox.checked) this.selectedPinnedPlugins.add(pluginId);
+                    else this.selectedPinnedPlugins.delete(pluginId);
+                    const summary = pinSection.querySelector('summary');
+                    if (summary) summary.textContent = `${this.t('排查_保持开启_标题')} (${this.selectedPinnedPlugins.size})`;
+                });
+                row.createSpan({ text: ` ${this.algorithm.getPluginName(pluginId)}` });
+            }
+        }
 
         // 操作按钮
         const actionContainer = this.contentEl.createDiv('troubleshoot-actions');
@@ -338,7 +365,7 @@ export class TroubleshootModal {
      * 开始排查
      */
     private async startTroubleshoot() {
-        this.state = this.algorithm.initState();
+        this.state = this.algorithm.initState(Array.from(this.selectedPinnedPlugins));
         this.lastDescription = this.t('排查_描述_禁用全部');
 
         await this.algorithm.startTroubleshoot(this.state);

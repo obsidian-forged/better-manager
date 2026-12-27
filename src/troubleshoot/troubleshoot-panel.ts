@@ -13,6 +13,7 @@ export class TroubleshootPanel {
     private containerEl: HTMLElement | null = null;
     private state: TroubleshootState = cloneState(INITIAL_TROUBLESHOOT_STATE);
     private lastDescription = "";
+    private selectedPinnedPlugins = new Set<string>();
     private onStateChange?: RenderCallback;
     private t: (key: string) => string;
 
@@ -103,6 +104,27 @@ export class TroubleshootPanel {
         const startPanel = page.createDiv("manager-troubleshoot__start");
         startPanel.createDiv({ cls: "manager-troubleshoot__start-title", text: this.t("排查_开始_按钮") });
         startPanel.createDiv({ cls: "manager-troubleshoot__start-desc", text: this.t("排查_开始会改变状态_提示") });
+
+        if (enabledPlugins.length > 0) {
+            const pinSection = startPanel.createEl("details", { cls: "troubleshoot-pin-section" });
+            pinSection.createEl("summary", {
+                text: `${this.t("排查_保持开启_标题")} (${this.selectedPinnedPlugins.size})`,
+            });
+            pinSection.createDiv({ cls: "manager-troubleshoot__start-desc", text: this.t("排查_保持开启_说明") });
+            const listEl = pinSection.createDiv("troubleshoot-pin-list");
+            for (const pluginId of enabledPlugins) {
+                const row = listEl.createEl("label", { cls: "troubleshoot-pin-item" });
+                const checkbox = row.createEl("input", { type: "checkbox" });
+                checkbox.checked = this.selectedPinnedPlugins.has(pluginId);
+                checkbox.addEventListener("change", () => {
+                    if (checkbox.checked) this.selectedPinnedPlugins.add(pluginId);
+                    else this.selectedPinnedPlugins.delete(pluginId);
+                    const summary = pinSection.querySelector("summary");
+                    if (summary) summary.textContent = `${this.t("排查_保持开启_标题")} (${this.selectedPinnedPlugins.size})`;
+                });
+                row.createSpan({ text: ` ${this.algorithm.getPluginName(pluginId)}` });
+            }
+        }
 
         const actions = startPanel.createDiv("manager-troubleshoot__actions");
         const startBtn = new ButtonComponent(actions);
@@ -342,7 +364,7 @@ export class TroubleshootPanel {
     }
 
     private async startTroubleshoot() {
-        this.state = this.algorithm.initState();
+        this.state = this.algorithm.initState(Array.from(this.selectedPinnedPlugins));
         this.lastDescription = this.t("排查_描述_禁用全部");
         await this.algorithm.startTroubleshoot(this.state);
         await this.saveState();

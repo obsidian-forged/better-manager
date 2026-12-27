@@ -6,6 +6,7 @@ import Commands from "src/command";
 import { githubProxyEnabled } from "src/github-url";
 import { addSettingTags } from '../setting-tags';
 import { protectionText } from '../protection-text';
+import { findSubfolderConflict, normalizeFolderPath } from '../../project-plugins';
 import { ondemandText } from '../../on-demand/text';
 import { confirmWithCheckbox, confirmWithModal } from '../../utils';
 // import { GROUP_STYLE, ITEM_STYLE, TAG_STYLE } from "src/data/data";
@@ -130,6 +131,66 @@ export default class ManagerBasis extends BaseSetting {
                 button.onClick(() => this.manager.onDemand?.openSettings());
             });
 
+        const projectConfig = this.settings.PROJECT_PLUGINS ?? { enabled: false, bindings: [] };
+        new Setting(this.containerEl)
+            .setName(this.manager.translator.t('设置_项目管理_标题'))
+            .setDesc(this.manager.translator.t('设置_项目管理_描述'))
+            .addToggle(toggle => toggle.setValue(projectConfig.enabled).onChange(this.action(async value => {
+                this.settings.PROJECT_PLUGINS = { ...projectConfig, enabled: value };
+                await this.manager.saveSettings({ captureDevice: false });
+                this.settingTab.renderSettings();
+            })));
+        if (projectConfig.enabled) {
+            let newFolder = '';
+            let newGroupId = this.settings.GROUPS[0]?.id ?? '';
+            new Setting(this.containerEl)
+                .setName(this.manager.translator.t('设置_项目管理_添加_标题'))
+                .addText(text => text
+                    .setPlaceholder(this.manager.translator.t('设置_项目管理_目录占位'))
+                    .onChange(value => { newFolder = value; }))
+                .addDropdown(dropdown => {
+                    for (const group of this.settings.GROUPS) {
+                        dropdown.addOption(group.id, group.name || group.id);
+                    }
+                    if (newGroupId) dropdown.setValue(newGroupId);
+                    dropdown.onChange(value => { newGroupId = value; });
+                })
+                .addButton(button => button
+                    .setButtonText(this.manager.translator.t('通用_新增_文本'))
+                    .setCta()
+                    .onClick(this.action(async () => {
+                        const folder = normalizeFolderPath(newFolder);
+                        if (!folder) return;
+                        const conflict = findSubfolderConflict(projectConfig.bindings, folder);
+                        if (conflict) {
+                            new Notice(this.manager.translator.t('设置_项目管理_子目录冲突', { folder: conflict.folder }));
+                            return;
+                        }
+                        const nextBindings = [
+                            ...projectConfig.bindings,
+                            { id: `proj-${Date.now()}`, folder, groupId: newGroupId || undefined },
+                        ];
+                        this.settings.PROJECT_PLUGINS = { ...projectConfig, bindings: nextBindings };
+                        await this.manager.saveSettings({ captureDevice: false });
+                        this.settingTab.renderSettings();
+                    })));
+            for (const binding of projectConfig.bindings) {
+                const groupName = this.settings.GROUPS.find(g => g.id === binding.groupId)?.name || binding.groupId || '-';
+                new Setting(this.containerEl)
+                    .setName(binding.folder)
+                    .setDesc(groupName)
+                    .addExtraButton(btn => btn
+                        .setIcon('trash')
+                        .setTooltip(this.manager.translator.t('通用_删除_文本'))
+                        .onClick(this.action(async () => {
+                            const nextBindings = projectConfig.bindings.filter(b => b.id !== binding.id);
+                            this.settings.PROJECT_PLUGINS = { ...projectConfig, bindings: nextBindings };
+                            await this.manager.saveSettings({ captureDevice: false });
+                            this.settingTab.renderSettings();
+                        })));
+            }
+        }
+
         conflictRow(new Setting(this.containerEl), ['AUTO_KEEP_NEWEST_CONFIG'])
             .setName(protectionText(this.manager, 'newestPolicyName'))
             .setDesc(protectionText(this.manager, 'newestPolicyDesc'))
@@ -211,6 +272,14 @@ export default class ManagerBasis extends BaseSetting {
             .addToggle(toggle => toggle.setValue(this.settings.SYNC_CHANGE_WARNINGS !== false).onChange(this.action(async value => {
                 this.settings.SYNC_CHANGE_WARNINGS = value;
                 await this.manager.saveSettings({ captureDevice: false });
+            })));
+
+        addSettingTags(new Setting(this.containerEl)
+            .setName(this.manager.translator.t('设置_基础设置_本地存储_标题'))
+            .setDesc(this.manager.translator.t('设置_基础设置_本地存储_描述')), syncTags)
+            .addToggle(toggle => toggle.setValue(this.manager.localOnlySettings).onChange(this.action(async value => {
+                await this.manager.setLocalOnlySettings(value);
+                this.settingTab.renderSettings();
             })));
 
         const persistenceBar = conflictRow(new Setting(this.containerEl), ['PERSISTENCE'])

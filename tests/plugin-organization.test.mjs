@@ -229,8 +229,8 @@ test('quick organization menus use checked native submenus and stage only an exi
     assert.equal(tags[0].checked, true); assert.equal(tags[0].disabled, true);
     assert.deepEqual(tags.map(item => item.title), ['Favorite', 'Work', '标签编辑_创建标签']);
     assert.equal(groups.at(-1).title, '分组编辑_创建分组');
-    assert.deepEqual(delays.map(item => [item.title, item.checked, item.disabled]), [['通用_无延迟_文本', false, false], ['Later (10s)', true, true], ['Slow (30s)', false, false]]);
-    await trigger(groups[1].click); await trigger(tags[1].click); await trigger(delays[2].click);
+    assert.deepEqual(delays.map(item => [item.title, item.checked, item.disabled]), [['通用_无延迟_文本', false, false], ['通用_立即加载_文本', false, false], ['Later (10s)', true, true], ['Slow (30s)', false, false]]);
+    await trigger(groups[1].click); await trigger(tags[1].click); await trigger(delays[3].click);
     const plugin = settings.Plugins.find(item => item.id === 'a');
     assert.equal(plugin.group, 'tools'); assert.deepEqual(plugin.tags, ['favorite', 'work']); assert.equal(plugin.delay, 'slow');
     assert.equal(calls.filter(([name]) => name === 'stage').length, 3);

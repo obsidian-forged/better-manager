@@ -3,6 +3,9 @@ export const CONFIG_MODE_STORAGE_KEY = 'bpm-config-sync-protection';
 export const CONFIG_CLEANUP_STORAGE_KEY = 'bpm-config-cleanup-pending';
 /** 本机曾经成功建立过 data.json；同步暂缺时不得把它当成首次安装。 */
 export const CONFIG_LOCAL_ESTABLISHED_STORAGE_KEY = 'bpm-local-settings-established';
+/** 仅本机存储模式：配置写入 Obsidian 本地存储（localStorage），不写入 data.json 也不跨库同步。 */
+export const LOCAL_ONLY_STORAGE_KEY = 'bpm-local-only-settings';
+export const LOCAL_ONLY_SETTINGS_DATA_KEY = 'bpm-local-only-settings-data';
 
 /**
  * 解析本机的同步保护开关：

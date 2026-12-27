@@ -31,6 +31,8 @@ export interface Tag {
 export const BPM_TAG_ID = "bpm-install"; // BPM 安装标识
 export const BPM_IGNORE_TAG = "bpm-ignore"; // BPM 忽略标识
 export const EONDR_PLUGIN_TAG_ID = "bpm-eondr-plugin"; // Eondr 自有插件标识
+/** 延迟启动白名单标识：保持写入 community-plugins.json，由 Obsidian 启动时立即加载。 */
+export const BPM_INSTANT_DELAY_ID = "__bpm_instant__";
 
 export interface Delay {
 

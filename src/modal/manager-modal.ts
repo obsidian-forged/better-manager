@@ -41,7 +41,7 @@ import {
     Platform,
 } from "obsidian";
 
-import { BetaSource, BPM_IGNORE_TAG, EONDR_PLUGIN_TAG_ID, InstallHistoryItem, ManagerPlugin, PluginLayoutItem } from "../data/types";
+import { BetaSource, BPM_IGNORE_TAG, BPM_INSTANT_DELAY_ID, EONDR_PLUGIN_TAG_ID, InstallHistoryItem, ManagerPlugin, PluginLayoutItem } from "../data/types";
 import { AppearanceProfile, AppearanceProfileMode, DEFAULT_MAIN_PAGE_ACTION_PLACEMENT, FilterOperator, MainPageActionId, ManagerSettings, PluginOverviewSort } from "../settings/data";
 import { confirmWithModal, managerOpen } from "../utils";
 import { describeHeapDelta, readHeapMB, RECLAIM_NOTICE_THRESHOLD_MB, RECLAIM_SETTLE_MS } from "../memory-reclaim";
@@ -671,8 +671,13 @@ export class ManagerModal extends Modal {
 
     private getDelayFilterOptions(allLabel: string, showTime = false): Array<[string, string]> {
         const delayCounts = this.settings.Plugins.reduce((acc: { [key: string]: number }, plugin) => { const delay = plugin.delay || ""; acc[delay] = (acc[delay] || 0) + 1; return acc; }, { "": 0 });
+        const instantLabel = this.manager.translator.t("通用_立即加载_文本");
         return [
             ["", allLabel],
+            [
+                BPM_INSTANT_DELAY_ID,
+                showTime ? `${instantLabel} [${delayCounts[BPM_INSTANT_DELAY_ID] || 0}]` : `${instantLabel} (${delayCounts[BPM_INSTANT_DELAY_ID] || 0})`,
+            ],
             ...this.settings.DELAYS.map((item): [string, string] => [
                 item.id,
                 showTime ? `${item.name} (${item.time}s) [${delayCounts[item.id] || 0}]` : `${item.name} (${delayCounts[item.id] || 0})`,
@@ -765,7 +770,7 @@ export class ManagerModal extends Modal {
     }
 
     private getDelayFilterValues(): string[] {
-        const availableValues = this.settings.DELAYS.map((delay) => delay.id);
+        const availableValues = [BPM_INSTANT_DELAY_ID, ...this.settings.DELAYS.map((delay) => delay.id)];
         const values = this.settings.PERSISTENCE
             ? this.filterValuesByAvailable(this.settings.FILTER_DELAY_VALUES, availableValues, "")
             : this.filterValuesByAvailable(this.delays, availableValues, "");
@@ -1548,10 +1553,19 @@ export class ManagerModal extends Modal {
 
         header?.querySelectorAll(".manager-item__name-delay").forEach((el) => el.remove());
         if (this.settings.DELAY && !this.editorMode && !isSelf && managerPlugin.delay !== "") {
-            const delay = this.settings.DELAYS.find((item) => item.id === managerPlugin.delay);
-            if (delay) {
-                const delayEl = this.createDelayBadge(delay.time);
-                metadataRow?.prepend(delayEl);
+            if (managerPlugin.delay === BPM_INSTANT_DELAY_ID) {
+                const instantEl = createSpan({
+                    cls: "manager-item__name-delay manager-item__name-delay--instant",
+                    text: this.manager.translator.t("通用_立即加载_文本"),
+                });
+                instantEl.setAttribute("aria-label", this.manager.translator.t("提示_立即加载_警告"));
+                metadataRow?.prepend(instantEl);
+            } else {
+                const delay = this.settings.DELAYS.find((item) => item.id === managerPlugin.delay);
+                if (delay) {
+                    const delayEl = this.createDelayBadge(delay.time);
+                    metadataRow?.prepend(delayEl);
+                }
             }
         }
 
@@ -1914,6 +1928,9 @@ export class ManagerModal extends Modal {
             submenu.addItem((item) => item.setTitle(t("通用_无延迟_文本")).setIcon("timer-off")
                 .setChecked(plugin.delay === "").setDisabled(plugin.delay === "")
                 .onClick(this.action(async () => { await this.assignPluginDelay(pluginId, ""); })));
+            submenu.addItem((item) => item.setTitle(t("通用_立即加载_文本")).setIcon("zap")
+                .setChecked(plugin.delay === BPM_INSTANT_DELAY_ID).setDisabled(plugin.delay === BPM_INSTANT_DELAY_ID)
+                .onClick(this.action(async () => { await this.assignPluginDelay(pluginId, BPM_INSTANT_DELAY_ID); })));
             if (delays.length > 0) submenu.addSeparator();
             for (const delay of delays) {
                 const assigned = plugin.delay === delay.id;
@@ -1942,8 +1959,11 @@ export class ManagerModal extends Modal {
     private async assignPluginDelay(pluginId: string, delayId: string): Promise<void> {
         const plugin = this.settings.Plugins.find((item) => item.id === pluginId);
         if (!plugin || plugin.delay === delayId) return;
-        if (delayId !== "" && !this.settings.DELAYS.some((delay) => delay.id === delayId)) return;
+        if (delayId !== "" && delayId !== BPM_INSTANT_DELAY_ID && !this.settings.DELAYS.some((delay) => delay.id === delayId)) return;
         await this.manager.overview.setPluginState(pluginId, { delay: delayId });
+        if (delayId === BPM_INSTANT_DELAY_ID) {
+            new Notice(this.manager.translator.t("提示_立即加载_警告"), 6000);
+        }
         await this.finishBulkMetadataEdit("批量编辑_已更新延迟", 1);
     }
 
@@ -2240,6 +2260,15 @@ export class ManagerModal extends Modal {
             .setTitle(t("通用_无延迟_文本"))
             .setIcon("timer-off")
             .onClick(() => { this.action(async () => { await this.applyBulkDelay(""); })(); }));
+        menu.addItem((item) => item
+            .setTitle(t("通用_立即加载_文本"))
+            .setIcon("zap")
+            .onClick(() => {
+                this.action(async () => {
+                    await this.applyBulkDelay(BPM_INSTANT_DELAY_ID);
+                    new Notice(t("提示_立即加载_警告"), 6000);
+                })();
+            }));
         if (this.settings.DELAYS.length > 0) menu.addSeparator();
         for (const delay of this.settings.DELAYS) {
             menu.addItem((item) => item
@@ -4760,6 +4789,7 @@ export class ManagerModal extends Modal {
                 if (this.settings.DELAY) {
                     const delays: Array<[string, string]> = [
                         ["", this.manager.translator.t("通用_无延迟_文本")],
+                        [BPM_INSTANT_DELAY_ID, this.manager.translator.t("通用_立即加载_文本")],
                         ...this.settings.DELAYS.map((item): [string, string] => [item.id, item.name]),
                     ];
                     const delaysEl = new DropdownComponent(itemEl.controlEl);
@@ -4782,6 +4812,9 @@ export class ManagerModal extends Modal {
                             return;
                         }
                         await this.manager.overview.setPluginState(plugin.id, { delay: val });
+                        if (val === BPM_INSTANT_DELAY_ID) {
+                            new Notice(this.manager.translator.t("提示_立即加载_警告"), 6000);
+                        }
                         this.refreshPluginCard(plugin.id, { allowReload: true });
                     }));
 
@@ -7368,7 +7401,19 @@ export class ManagerModal extends Modal {
         textWrap.createDiv({ cls: "manager-transfer-card__title", text: t("导入导出_导出标题") });
         textWrap.createDiv({ cls: "manager-transfer-card__desc", text: t("导入导出_导出说明") });
 
-        const downloadBtn = new ButtonComponent(header);
+        const actions = header.createDiv("manager-transfer-card__actions");
+        const exportEnabledBtn = new ButtonComponent(actions);
+        exportEnabledBtn.setIcon("check-circle");
+        exportEnabledBtn.setButtonText(t("导入导出_一键导出已启用"));
+        exportEnabledBtn.setTooltip(t("导入导出_一键导出已启用_说明"));
+        exportEnabledBtn.setDisabled(this.transferBusy);
+        exportEnabledBtn.onClick(() => {
+            this.action(async () => {
+                await this.exportTransferPackage("download", this.createEnabledOnlyTransferBuildOptions());
+            })();
+        });
+
+        const downloadBtn = new ButtonComponent(actions);
         downloadBtn.setIcon("download");
         downloadBtn.setButtonText(t("导入导出_下载JSON"));
         downloadBtn.setCta();
@@ -7655,9 +7700,37 @@ export class ManagerModal extends Modal {
         return path;
     }
 
-    private async exportTransferPackage(mode: "download" | "vault") {
+    private createEnabledOnlyTransferBuildOptions(): ManagerTransferBuildOptions {
+        const manifests = this.appPlugins.manifests;
+        const enabledPluginIds: string[] = [];
+        for (const id of Object.keys(manifests)) {
+            if (id === this.manager.manifest.id) continue;
+            const mp = this.settings.Plugins.find(p => p.id === id);
+            const isEnabled = this.settings.DELAY
+                ? Boolean(mp?.enabled)
+                : this.appPlugins.enabledPlugins.has(id);
+            if (isEnabled) enabledPluginIds.push(id);
+        }
+        const customCss = (this.app as unknown as { customCss?: { theme?: string } }).customCss;
+        const activeTheme = typeof customCss?.theme === "string" ? customCss.theme.trim() : "";
+        const selectedThemeNames = activeTheme ? [activeTheme] : [];
+        return {
+            plugins: enabledPluginIds.length > 0,
+            themes: selectedThemeNames.length > 0,
+            pluginConfigs: false,
+            taxonomy: false,
+            layout: false,
+            sources: false,
+            workspaceSettings: false,
+            selectedPluginIds: enabledPluginIds,
+            selectedThemeNames,
+            selectedPluginConfigIds: [],
+        };
+    }
+
+    private async exportTransferPackage(mode: "download" | "vault", overrideOptions?: ManagerTransferBuildOptions) {
         if (this.transferBusy) return;
-        const selectedOptions = this.createSelectedTransferBuildOptions();
+        const selectedOptions = overrideOptions ?? this.createSelectedTransferBuildOptions();
         if (
             (selectedOptions.selectedPluginIds || []).length
             + (selectedOptions.selectedThemeNames || []).length

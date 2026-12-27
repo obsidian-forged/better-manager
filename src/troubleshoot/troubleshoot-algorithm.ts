@@ -131,26 +131,38 @@ export class TroubleshootAlgorithm {
 
     /**
      * 初始化排查状态
+     * @param pinnedPlugins 排查期间保持开启的插件 ID 列表（不参与二分禁用）
      */
-    initState(): TroubleshootState {
+    initState(pinnedPlugins: string[] = []): TroubleshootState {
         const enabled = this.getEnabledPlugins();
+        const pinnedSet = new Set(pinnedPlugins);
+        const pinned = enabled.filter((id) => pinnedSet.has(id));
+        const suspects = enabled.filter((id) => !pinnedSet.has(id));
         return {
             status: 'running',
             originalEnabledPlugins: [...enabled],
+            pinnedPlugins: pinned,
             phase: 'confirm',
-            suspectPool: [...enabled],
+            suspectPool: [...suspects],
             clearedPlugins: [],
             currentStep: 1,
             history: [],
             // 新增字段用于新算法
             algorithmState: {
                 stage: 'initial-confirm',
-                currentSet: [...enabled],
+                currentSet: [...suspects],
                 fixedSet: [],
                 searchSet: [],
                 foundFirst: null,
             },
         };
+    }
+
+    /** 启用待测插件集合，并始终保留用户固定开启的插件。 */
+    private async applyTestPlugins(state: TroubleshootState, pluginsToEnable: string[]): Promise<void> {
+        const pinned = state.pinnedPlugins ?? [];
+        const combined = pinned.length > 0 ? Array.from(new Set([...pinned, ...pluginsToEnable])) : pluginsToEnable;
+        await this.setEnabledPlugins(combined);
     }
 
     /**
@@ -258,7 +270,7 @@ export class TroubleshootAlgorithm {
         algo.c2 = algo.currentSet.filter(id => !c1.includes(id));
 
         this.recordHistory(state, 'enable-half', []);
-        await this.setEnabledPlugins(c1);
+        await this.applyTestPlugins(state, c1);
 
         return {
             type: 'continue',
@@ -290,7 +302,7 @@ export class TroubleshootAlgorithm {
                 // C1 没问题，测试 C2
                 algo.testingHalf = 'second';
                 this.recordHistory(state, 'enable-half', algo.c1!);
-                await this.setEnabledPlugins(algo.c2!);
+                await this.applyTestPlugins(state, algo.c2!);
 
                 return {
                     type: 'continue',
@@ -326,7 +338,7 @@ export class TroubleshootAlgorithm {
             algo.foundFirst = algo.currentSet[0];
 
             this.recordHistory(state, 'isolate', algo.currentSet);
-            await this.setEnabledPlugins([algo.foundFirst]);
+            await this.applyTestPlugins(state, [algo.foundFirst]);
 
             return {
                 type: 'continue',
@@ -346,7 +358,7 @@ export class TroubleshootAlgorithm {
             algo.verifyStep = 'test-first';
 
             this.recordHistory(state, 'isolate', algo.currentSet);
-            await this.setEnabledPlugins([algo.currentSet[0]]);
+            await this.applyTestPlugins(state, [algo.currentSet[0]]);
 
             return {
                 type: 'continue',
@@ -365,7 +377,7 @@ export class TroubleshootAlgorithm {
         algo.c2 = c2;
 
         this.recordHistory(state, 'enable-half', algo.currentSet);
-        await this.setEnabledPlugins(c1);
+        await this.applyTestPlugins(state, c1);
 
         return {
             type: 'continue',
@@ -398,7 +410,7 @@ export class TroubleshootAlgorithm {
 
         const testSet = [...algo.fixedSet, ...b1];
         this.recordHistory(state, 'test-pair', algo.c2!);
-        await this.setEnabledPlugins(testSet);
+        await this.applyTestPlugins(state, testSet);
 
         state.currentStep++;
 
@@ -445,7 +457,7 @@ export class TroubleshootAlgorithm {
 
             const testSet = [...algo.fixedSet, ...a1];
             this.recordHistory(state, 'test-pair', algo.searchSet);
-            await this.setEnabledPlugins(testSet);
+            await this.applyTestPlugins(state, testSet);
 
             return {
                 type: 'continue',
@@ -464,7 +476,7 @@ export class TroubleshootAlgorithm {
 
         const testSet = [...algo.fixedSet, ...b1];
         this.recordHistory(state, 'test-pair', algo.searchSet);
-        await this.setEnabledPlugins(testSet);
+        await this.applyTestPlugins(state, testSet);
 
         return {
             type: 'continue',
@@ -518,7 +530,7 @@ export class TroubleshootAlgorithm {
 
         const testSet = [...algo.fixedSet, ...a1];
         this.recordHistory(state, 'test-pair', algo.searchSet);
-        await this.setEnabledPlugins(testSet);
+        await this.applyTestPlugins(state, testSet);
 
         return {
             type: 'continue',
@@ -584,7 +596,7 @@ export class TroubleshootAlgorithm {
             // 第一个没问题，测试第二个
             algo.verifyStep = 'test-second';
             this.recordHistory(state, 'isolate', [pair[0]]);
-            await this.setEnabledPlugins([pair[1]]);
+            await this.applyTestPlugins(state, [pair[1]]);
 
             return {
                 type: 'continue',
@@ -623,7 +635,7 @@ export class TroubleshootAlgorithm {
         algo.stage = 'initial-confirm';
 
         this.recordHistory(state, 'disable-all', state.originalEnabledPlugins);
-        await this.setEnabledPlugins([]);
+        await this.applyTestPlugins(state, []);
     }
 
     /**

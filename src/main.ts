@@ -1,3 +1,4 @@
+import type { WorkspaceLeaf } from 'obsidian';
 import { UpdateService } from './updates/update-service';
 import type { UpdateStatus } from './updates/types';
 import { PluginHistory } from './rollback/plugin-history';
@@ -5,7 +6,14 @@ import type { ReleaseHighlightsModal } from './modal/release-highlights-modal';
 import { settingsFingerprint } from './settings/session-store';
 import { ProtectedConfigSession } from './settings/protected-session';
 import { applySettingsEdit, copySettingsRecord, queueSettingsSave, reconcileSettingsRecord, settingsSaveMessage } from './settings/save-request';
-import { CONFIG_CLEANUP_STORAGE_KEY, CONFIG_LOCAL_ESTABLISHED_STORAGE_KEY, CONFIG_MODE_STORAGE_KEY, resolveConfigSyncProtection } from './settings/config-mode';
+import {
+    CONFIG_CLEANUP_STORAGE_KEY,
+    CONFIG_LOCAL_ESTABLISHED_STORAGE_KEY,
+    CONFIG_MODE_STORAGE_KEY,
+    LOCAL_ONLY_SETTINGS_DATA_KEY,
+    LOCAL_ONLY_STORAGE_KEY,
+    resolveConfigSyncProtection,
+} from './settings/config-mode';
 import { ConfigEditClock, editTime, sameEditedContent, timestampOrder } from './settings/config-timestamp';
 import { mergeLocalSettings } from './settings/local-settings-merge';
 import { detectSyncPlugins } from './settings/sync-detector';
@@ -24,6 +32,7 @@ import { BackgroundTaskCenter, BackgroundTaskHandle } from './tasks/task-center'
 import { DeviceManager } from './devices/device-manager';
 import { OverviewState } from './overview-state';
 import { OnDemandRuntime } from './on-demand/runtime';
+import { ProjectPluginRuntime } from './project-plugins';
 import { featureEnabled, toolEnabled } from './features';
 import { DelayWaitNotice } from './delay-wait-notice';
 import { normalizePath, ObsidianProtocolData, Plugin, PluginManifest, Workspace } from 'obsidian';
@@ -38,7 +47,7 @@ import Commands from './command';
 import Agreement from 'src/agreement';
 import { RepoResolver, ensureBpmTagExists, BPM_TAG_ID } from './repo-resolver';
 import { getLanguage, Notice, Platform, requestUrl, requireApiVersion } from 'obsidian';
-import { BetaSource, ManagerPlugin, BPM_IGNORE_TAG, EONDR_PLUGIN_TAG_ID } from './data/types';
+import { BetaSource, ManagerPlugin, BPM_IGNORE_TAG, BPM_INSTANT_DELAY_ID, EONDR_PLUGIN_TAG_ID } from './data/types';
 import { runMigrations } from './migrations';
 import { migrateLegacyRibbonSettings } from './ribbon-migration';
 import { enrichStatisticsVersions, fetchReleaseVersions, installThemeFromGithub, ReleaseVersion, sanitizeRepo } from './github-install';
@@ -228,6 +237,7 @@ export default class Manager extends Plugin {
 
     public readonly overview = new OverviewState(this);
     public onDemand?: OnDemandRuntime;
+    public projectPlugins?: ProjectPluginRuntime;
 
     public onload(): void {
         if (this.isUnloaded || this.initialization) return;
@@ -375,6 +385,8 @@ export default class Manager extends Plugin {
         // 先投影本机预设，再构造延迟队列；Select the device preset before queuing plugins.
         this.synchronizePlugins(Object.values(this.appPlugins.manifests), { save: false });
         this.onDemand = new OnDemandRuntime(this);
+        this.projectPlugins = new ProjectPluginRuntime(this);
+        this.projectPlugins.initialize();
         // 按需加载是附加能力；它失败不能拖垮延迟启动/BPM 本体。
         // On-demand is additive; its failure must never block delay startup or BPM itself.
         try { await this.onDemand.initialize(); }
@@ -1125,9 +1137,47 @@ export default class Manager extends Plugin {
         catch (error) { this.reportError("Refreshing Ribbon view failed", error); }
     }
 
+    public localOnlySettings = false;
+
+    public async setLocalOnlySettings(enabled: boolean): Promise<void> {
+        const storage = this.localSettingsState ?? new LocalStateStore(this);
+        this.localSettingsState = storage;
+        this.localOnlySettings = enabled;
+        storage.saveLocalStorage(LOCAL_ONLY_STORAGE_KEY, enabled ? 'on' : 'off');
+        if (enabled) {
+            const value = copySettingsRecord(this.devices?.persistedSettings() ?? this.settings);
+            storage.saveLocalStorage(LOCAL_ONLY_SETTINGS_DATA_KEY, value);
+            this.persistedSettingsJson = JSON.stringify(value);
+            this.lastPublishedSettings = value;
+            this.pendingSettingsSnapshot = undefined;
+            this.localSettingsMissing = false;
+            this.localSettingsFresh = false;
+        } else {
+            await this.saveSettings({ captureDevice: false });
+        }
+    }
+
     public async loadSettings() {
         const storage = new LocalStateStore(this);
         this.localSettingsState = storage;
+        const storedLocalOnly = storage.loadLocalStorage(LOCAL_ONLY_STORAGE_KEY);
+        this.localOnlySettings = storedLocalOnly === 'on' || storedLocalOnly === true;
+        if (this.localOnlySettings) {
+            this.configProtection = undefined;
+            this.protectionPreference = false;
+            this.localSettingsMissing = false;
+            this.localSettingsFresh = false;
+            let localRaw: unknown = storage.loadLocalStorage(LOCAL_ONLY_SETTINGS_DATA_KEY);
+            if (!localRaw || typeof localRaw !== 'object' || Array.isArray(localRaw)) {
+                localRaw = await this.loadData();
+            }
+            this.settings = this.normalizeSettings(localRaw) as unknown as ManagerSettings;
+            this.pendingSettingsSnapshot = undefined;
+            this.lastPublishedSettings = copySettingsRecord(this.settings);
+            this.persistedSettingsJson = JSON.stringify(this.lastPublishedSettings);
+            storage.saveLocalStorage(LOCAL_ONLY_SETTINGS_DATA_KEY, this.lastPublishedSettings);
+            return;
+        }
         const raw: unknown = await this.loadData();
         // 同步保护是设备本地选择；旧版本写在 data.json 里的值只用于一次性迁移。
         // Sync protection is a device-local choice; a legacy data.json value only seeds the migration.
@@ -1568,6 +1618,15 @@ export default class Manager extends Plugin {
             }
             const serialized = JSON.stringify(value);
             if (serialized === this.persistedSettingsJson && request.automatic) return;
+            if (this.localOnlySettings) {
+                const storage = this.localSettingsState ?? new LocalStateStore(this);
+                this.localSettingsState = storage;
+                storage.saveLocalStorage(LOCAL_ONLY_SETTINGS_DATA_KEY, value);
+                this.persistedSettingsJson = serialized;
+                this.lastPublishedSettings = copySettingsRecord(value);
+                this.pendingSettingsSnapshot = undefined;
+                return;
+            }
             if (!this.configProtection && request.automatic && !this.syncServiceDetected && !this.syncServiceDetectionFailed) {
                 try { this.syncServiceDetected = await this.hasEnabledSyncService(); }
                 catch (error) {
@@ -2113,7 +2172,7 @@ export default class Manager extends Plugin {
                     else if (!enabled && running) await this.appPlugins.disablePlugin(plugin.id);
                 } else if (!enabled) {
                     if (persisted || running) await this.appPlugins.disablePluginAndSave(plugin.id);
-                } else if (this.settings.DELAY) {
+                } else if (this.settings.DELAY && record.delay !== BPM_INSTANT_DELAY_ID) {
                     if (persisted) await this.appPlugins.disablePluginAndSave(plugin.id);
                 } else if (!persisted || !running) {
                     await this.appPlugins.enablePluginAndSave(plugin.id);
@@ -2586,6 +2645,10 @@ export default class Manager extends Plugin {
         return Boolean(this.settings.Plugins.find(plugin => plugin.id === pluginId)?.tags?.includes(BPM_IGNORE_TAG));
     }
 
+    private isInstantLoadPlugin(pluginId: string): boolean {
+        return this.settings.Plugins.find(plugin => plugin.id === pluginId)?.delay === BPM_INSTANT_DELAY_ID;
+    }
+
     private getDelayManagedPluginManifests(): PluginManifest[] {
         return Object.values(this.appPlugins.manifests)
             .filter((pm: PluginManifest) => pm.id !== this.manifest.id && !this.isBpmIgnoredPlugin(pm.id));
@@ -2610,7 +2673,7 @@ export default class Manager extends Plugin {
         this.synchronizePlugins(plugins);
 
         for (const plugin of this.getDelayManagedPluginManifests()) {
-            if (this.onDemand?.configured(plugin.id)) continue;
+            if (this.onDemand?.configured(plugin.id) || this.isInstantLoadPlugin(plugin.id)) continue;
             // 插件状态
             const isEnabled = this.appPlugins.enabledPlugins.has(plugin.id);
             if (isEnabled) {
@@ -2650,7 +2713,7 @@ export default class Manager extends Plugin {
     public async disableDelaysForAllPlugins() {
         const plugins = this.getDelayManagedPluginManifests();
         for (const pm of plugins) {
-            if (this.onDemand?.configured(pm.id)) continue;
+            if (this.onDemand?.configured(pm.id) || this.isInstantLoadPlugin(pm.id)) continue;
             const plugin = this.settings.Plugins.find(p => p.id === pm.id)
             if (plugin) {
                 if (plugin.enabled) {
@@ -2682,7 +2745,7 @@ export default class Manager extends Plugin {
         for (const plugin of this.getDelayManagedPluginManifests()) {
             if (plugin.id === this.manifest.id || (Platform.isMobileApp && plugin.isDesktopOnly)) continue;
             const record = this.settings.Plugins.find(p => p.id === plugin.id);
-            if (!record || !record.enabled || this.onDemand?.configured(plugin.id)) continue;
+            if (!record || !record.enabled || record.delay === BPM_INSTANT_DELAY_ID || this.onDemand?.configured(plugin.id)) continue;
 
             const delay = this.settings.DELAYS.find(item => item.id === record.delay);
             // delay 为空档或指向不存在的档位时回落 0（与旧行为一致，档位语义归配置层）
@@ -2739,9 +2802,50 @@ export default class Manager extends Plugin {
      * 延迟档位仍是 earliestAt（保住「按延迟配置在指定秒数后启用」的语义），
      * 队列只负责节奏与确认。
      */
+    private collectSidebarLeafCounts(): Map<string, number> {
+        const counts = new Map<string, number>();
+        const workspace = this.app?.workspace;
+        if (!workspace) return counts;
+        workspace.iterateAllLeaves((leaf) => {
+            const root = leaf.getRoot();
+            if (root !== workspace.leftSplit && root !== workspace.rightSplit) return;
+            const viewType = leaf.getViewState()?.type;
+            if (!viewType || viewType === 'empty' || viewType === 'markdown') return;
+            const key = `${root === workspace.leftSplit ? 'left' : 'right'}:${viewType}`;
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+        });
+        return counts;
+    }
+
+    private deduplicateSidebarLeaves(beforeCounts: Map<string, number>): void {
+        const workspace = this.app?.workspace;
+        if (!workspace) return;
+        const leavesByKey = new Map<string, WorkspaceLeaf[]>();
+        workspace.iterateAllLeaves((leaf) => {
+            const root = leaf.getRoot();
+            if (root !== workspace.leftSplit && root !== workspace.rightSplit) return;
+            const viewType = leaf.getViewState()?.type;
+            if (!viewType || viewType === 'empty' || viewType === 'markdown') return;
+            const key = `${root === workspace.leftSplit ? 'left' : 'right'}:${viewType}`;
+            const list = leavesByKey.get(key) ?? [];
+            list.push(leaf);
+            leavesByKey.set(key, list);
+        });
+        for (const [key, leaves] of leavesByKey) {
+            const prior = beforeCounts.get(key) ?? 0;
+            // 仅当延迟启动前该侧边栏已存在同类型标签页，且启动后数量增加时，移除多余的重复标签页。
+            if (prior > 0 && leaves.length > prior) {
+                for (let i = prior; i < leaves.length; i++) {
+                    leaves[i].detach();
+                }
+            }
+        }
+    }
+
     private async drainDelayQueue(): Promise<void> {
         if (this.delayQueueRunning) return;
         this.delayQueueRunning = true;
+        const sidebarBefore = this.collectSidebarLeafCounts();
 
         try {
             while (this.delayQueue.length > 0) {
@@ -2762,6 +2866,9 @@ export default class Manager extends Plugin {
                 this.lastDelayStartReport.push(result);
 
                 if (this.isUnloaded) return;
+                if (result.ok) {
+                    this.deduplicateSidebarLeaves(sidebarBefore);
+                }
                 // 插件的 onload 里才注册 ribbon 图标，等它落定再补一次登记；
                 // 走防抖器，避免几十个插件连打 ribbon 重绘与 workspace.json 落盘
                 if (result.ok && this.isRibbonManagerEnabled()) {
@@ -2775,6 +2882,9 @@ export default class Manager extends Plugin {
             this.delayQueueRunning = false;
         }
 
+        if (!this.isUnloaded) {
+            this.deduplicateSidebarLeaves(sidebarBefore);
+        }
         this.reportDelayStartSummary();
     }
 

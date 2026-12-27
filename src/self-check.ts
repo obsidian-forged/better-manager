@@ -1,6 +1,6 @@
 import { App, ButtonComponent, Modal, Notice, normalizePath, setIcon } from 'obsidian';
 import Manager from 'main';
-import { BPM_IGNORE_TAG } from './data/types';
+import { BPM_IGNORE_TAG, BPM_INSTANT_DELAY_ID } from './data/types';
 
 type ManifestLike = {
     name?: string;
@@ -32,15 +32,23 @@ const isBpmIgnoredPlugin = (manager: Manager, pluginId: string): boolean => {
     return Boolean(manager.settings.Plugins.find((plugin) => plugin.id === pluginId)?.tags?.includes(BPM_IGNORE_TAG));
 };
 
+const isInstantLoadPlugin = (manager: Manager, pluginId: string): boolean => {
+    return manager.settings.Plugins.find((plugin) => plugin.id === pluginId)?.delay === BPM_INSTANT_DELAY_ID;
+};
+
+const isExemptFromTakeover = (manager: Manager, pluginId: string): boolean => {
+    return isBpmIgnoredPlugin(manager, pluginId) || isInstantLoadPlugin(manager, pluginId);
+};
+
 const getTakeoverCandidates = (manager: Manager, communityPlugins: string[]): string[] => {
     const bpmId = manager.manifest.id;
-    return uniq(communityPlugins).filter((id) => id !== bpmId && !isBpmIgnoredPlugin(manager, id));
+    return uniq(communityPlugins).filter((id) => id !== bpmId && !isExemptFromTakeover(manager, id));
 };
 
 const getObsidianControlledPluginsAfterTakeover = (manager: Manager, communityPlugins: string[]): string[] => {
     const bpmId = manager.manifest.id;
-    const ignoredPlugins = uniq(communityPlugins).filter((id) => id !== bpmId && isBpmIgnoredPlugin(manager, id));
-    return uniq([bpmId, ...ignoredPlugins]);
+    const exemptPlugins = uniq(communityPlugins).filter((id) => id !== bpmId && isExemptFromTakeover(manager, id));
+    return uniq([bpmId, ...exemptPlugins]);
 };
 
 async function readCommunityPlugins(manager: Manager): Promise<string[]> {
@@ -80,7 +88,7 @@ function syncTakeoverPluginRecords(manager: Manager, pluginIds: string[]): boole
     const manifests = getManifestMap(manager);
     let changed = false;
 
-    for (const id of uniq(pluginIds).filter((pluginId) => !isBpmIgnoredPlugin(manager, pluginId))) {
+    for (const id of uniq(pluginIds).filter((pluginId) => !isExemptFromTakeover(manager, pluginId))) {
         const existing = manager.settings.Plugins.find((plugin) => plugin.id === id);
         if (existing) {
             if (!existing.enabled) {
