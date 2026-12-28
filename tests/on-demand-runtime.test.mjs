@@ -104,11 +104,18 @@ function fixture({ vaultName = 'Vault A', local = new Map(), sharedDisk, basePat
         async write(path, text) { disk.set(path, text); },
         async mkdir() {},
     };
-    const leaves = [];
+    const leaves = [], events = new Map();
+    const emit = (name, ...args) => events.get(name)?.forEach(callback => callback(...args));
     const makeLeaf = () => {
+        const tabHeaderEl = new EventTarget();
+        tabHeaderEl.querySelector = () => null;
+        let current = { type: 'empty' };
         const leaf = {
+            tabHeaderEl,
+            getViewState() { return current; },
             view: undefined,
             async setViewState(viewState) {
+                current = viewState;
                 state.viewStates.push(viewState);
                 if (viewState.type === ON_DEMAND_VIEW && state.views[ON_DEMAND_VIEW]) leaf.view = state.views[ON_DEMAND_VIEW](leaf);
             },
@@ -119,7 +126,15 @@ function fixture({ vaultName = 'Vault A', local = new Map(), sharedDisk, basePat
     };
     const workspace = {
         layoutReady: true,
-        on(name, callback) { (name === 'file-menu' ? state.fileMenus : state.editorMenus).push(callback); return { name }; },
+        on(name, callback) {
+            if (name === 'file-menu') state.fileMenus.push(callback);
+            if (name === 'editor-menu') state.editorMenus.push(callback);
+            if (!events.has(name)) events.set(name, new Set());
+            events.get(name).add(callback);
+            return { name, callback };
+        },
+        offref({ name, callback }) { events.get(name)?.delete(callback); },
+        iterateAllLeaves(callback) { leaves.forEach(callback); },
         onLayoutReady(callback) { callback(); },
         getLeavesOfType(type) { return leaves.filter(leaf => leaf.view?.getViewType() === type); },
         getRightLeaf() { return makeLeaf(); },
@@ -157,7 +172,7 @@ function fixture({ vaultName = 'Vault A', local = new Map(), sharedDisk, basePat
         async savePendingSettings() { state.settingsSaves = (state.settingsSaves || 0) + 1; },
     };
     const runtime = new OnDemandRuntime(manager);
-    return { runtime, manager, state, disk, registry, manifests, plugins, enabledPlugins, settings, leaves, local, install };
+    return { runtime, manager, state, disk, registry, manifests, plugins, enabledPlugins, settings, leaves, local, install, makeLeaf, emit };
 }
 
 const originalWindow = globalThis.window;
@@ -511,5 +526,193 @@ test('disabling while a load is in flight leaves the plugin unloaded', async () 
     await pending;
     await flush();
     assert.equal(f.plugins.lazy, undefined);
+    f.runtime.dispose();
+});
+
+function registerViewPlugin(f, type) {
+    const registry = { markdown: () => {} };
+    f.manager.app.viewRegistry = { viewByType: registry };
+    const api = f.manager.appPlugins;
+    const enable = api.enablePlugin, disable = api.disablePlugin, persist = api.disablePluginAndSave;
+    api.enablePlugin = async id => {
+        registry[type] = () => {};
+        return enable(id);
+    };
+    api.disablePlugin = async id => {
+        // In Obsidian the runtime unload leaves the native startup list alone.
+        const saved = f.enabledPlugins.has(id);
+        delete registry[type];
+        await disable(id);
+        if (saved) f.enabledPlugins.add(id);
+    };
+    api.disablePluginAndSave = async id => {
+        // A live plugin marked user-disabled would detach all its leaves.
+        if (f.plugins[id]) for (const leaf of [...f.leaves]) {
+            if (leaf.getViewState().type === type) leaf.detach();
+        }
+        await persist(id);
+    };
+}
+
+test('sleep keeps native tabs and clicking the already active tab reopens only its owner, even after restart', async () => {
+    const f = await initialized();
+    const type = 'recent-files';
+    registerViewPlugin(f, type);
+    await f.manager.appPlugins.enablePlugin('lazy');
+    const tab = f.makeLeaf();
+    await tab.setViewState({ type });
+    const click = () => tab.tabHeaderEl.dispatchEvent(new Event('click'));
+    await f.runtime.configure('lazy', true);
+    assert.ok(f.leaves.includes(tab));
+    assert.equal(f.enabledPlugins.has('lazy'), false);
+    assert.equal(f.state.disableSaves, 1);
+    assert.deepEqual(f.settings.ON_DEMAND.viewTriggers, {});
+    const unrelated = f.makeLeaf();
+    await unrelated.setViewState({ type: 'markdown' });
+    f.emit('layout-change');
+    f.emit('active-leaf-change', unrelated);
+    assert.equal(f.plugins.lazy, undefined);
+
+    click();
+    await flush();
+    assert.ok(f.plugins.lazy);
+    const secondTab = f.makeLeaf();
+    await secondTab.setViewState({ type });
+    // Sleep before the workspace emits layout-change for this new tab.
+    await f.runtime.unloadNow('lazy');
+    await tab.setViewState({ type: 'empty' });
+    f.emit('layout-change');
+    await tab.setViewState({ type });
+    f.emit('layout-change');
+    assert.equal(f.plugins.lazy, undefined);
+    click();
+    f.emit('active-leaf-change', tab);
+    await flush();
+    assert.deepEqual(f.state.loads, ['lazy', 'lazy', 'lazy']);
+    await f.runtime.unloadNow('lazy');
+    f.runtime.dispose();
+    click();
+    assert.equal(f.plugins.lazy, undefined);
+
+    const restarted = new OnDemandRuntime(f.manager);
+    await restarted.initialize();
+    await restarted.apply('lazy', true);
+    f.emit('layout-change');
+    assert.equal(f.state.loads.length, 3);
+    click();
+    await flush();
+    assert.equal(f.state.loads.length, 4);
+    await restarted.unloadNow('lazy');
+    f.manifests.lazy.version = '2';
+    click();
+    assert.equal(f.plugins.lazy, undefined);
+    restarted.dispose();
+});
+
+test('layout restoration emits activation before onLayoutReady and must not wake cached plugins', async () => {
+    const f = fixture();
+    const workspace = f.manager.app.workspace;
+    let ready;
+    workspace.layoutReady = false;
+    workspace.onLayoutReady = callback => { ready = callback; };
+    f.settings.ON_DEMAND.plugins = ['lazy'];
+    await f.runtime.writeCache({ schema: 1, plugins: {
+        lazy: { version: '1.0.0', commands: [], viewTypes: ['recent-files'] },
+    } });
+    await f.runtime.initialize();
+    const tab = f.makeLeaf();
+    await tab.setViewState({ type: 'recent-files' });
+    workspace.layoutReady = true;
+    f.emit('active-leaf-change', tab);
+    f.emit('layout-change');
+    ready();
+    f.emit('layout-change');
+    await flush();
+    assert.deepEqual(f.state.loads, []);
+    tab.tabHeaderEl.dispatchEvent(new Event('click'));
+    await flush();
+    assert.deepEqual(f.state.loads, ['lazy']);
+    f.runtime.dispose();
+});
+
+test('command-only caches refresh view ownership once without guessing a view from the plugin id', async () => {
+    const f = fixture();
+    f.settings.ON_DEMAND.plugins = ['lazy'];
+    registerViewPlugin(f, 'abstract-folder-view');
+    const tab = f.makeLeaf();
+    await tab.setViewState({ type: 'abstract-folder-view' });
+    await f.runtime.writeCache({ schema: 1, plugins: { lazy: { version: '1.0.0', commands: [] } } });
+    await f.runtime.initialize();
+    await f.runtime.apply('lazy', true);
+    await f.runtime.apply('lazy', true);
+    assert.deepEqual(f.state.loads, ['lazy']);
+    assert.equal(f.plugins.lazy, undefined);
+    f.emit('active-leaf-change', tab);
+    await flush();
+    assert.ok(f.plugins.lazy);
+    f.runtime.dispose();
+});
+
+test('manual view and file triggers survive other edits and restart, including idle unload and opt-out', async () => {
+    const f = await initialized();
+    await f.runtime.configure('lazy', true);
+    await f.runtime.setTriggers('lazy', ['.base'], ['Calendar']);
+    await f.runtime.setTriggers('other', ['.canvas'], ['other-view']);
+    await f.runtime.setOptions({ autoUnloadMinutes: 5 });
+    await f.runtime.configure('other', true);
+    await f.runtime.setOptions({ views: false });
+    f.runtime.dispose();
+    const restarted = new OnDemandRuntime(f.manager);
+    await restarted.initialize();
+    assert.deepEqual(f.settings.ON_DEMAND.fileTriggers, { lazy: ['.base'], other: ['.canvas'] });
+    assert.deepEqual(f.settings.ON_DEMAND.viewTriggers, { lazy: ['Calendar'], other: ['other-view'] });
+    assert.equal(restarted.options().autoUnloadMinutes, 5);
+    const tab = f.makeLeaf();
+    await tab.setViewState({ type: 'calendar' });
+    f.emit('layout-change');
+    await flush();
+    assert.ok(f.plugins.lazy);
+    assert.equal(f.plugins.other, undefined);
+    restarted.lastActiveAt.set('lazy', Date.now() - 301000);
+    const poll = [...fixtureWindow.intervals.values()].at(-1);
+    poll();
+    await flush();
+    f.emit('layout-change');
+    assert.equal(f.plugins.lazy, undefined);
+    f.emit('active-leaf-change', tab);
+    await flush();
+    assert.ok(f.plugins.lazy);
+    await restarted.setOptions({ autoUnloadMinutes: 0 });
+    restarted.lastActiveAt.set('lazy', Date.now() - 301000);
+    poll();
+    assert.ok(f.plugins.lazy);
+    await restarted.unloadNow('lazy');
+    f.emit('file-open', { name: 'Demo.BASE' });
+    await flush();
+    assert.ok(f.plugins.lazy);
+    restarted.dispose();
+});
+
+test('disabled plugins, detached tabs and malformed trigger entries cannot wake a plugin', async () => {
+    const f = fixture();
+    f.settings.ON_DEMAND = {
+        plugins: ['lazy'], viewTriggers: { lazy: [null, 1, ' custom ', ''], other: 'bad' },
+        fileTriggers: { lazy: [false] }, autoUnloadMinutes: -1,
+    };
+    const tab = f.makeLeaf();
+    await tab.setViewState({ type: 'custom' });
+    await f.runtime.initialize();
+    assert.deepEqual(f.settings.ON_DEMAND.viewTriggers, { lazy: ['custom'] });
+    assert.deepEqual(f.settings.ON_DEMAND.fileTriggers, {});
+    assert.equal(f.runtime.options().autoUnloadMinutes, undefined);
+    f.settings.Plugins[0].enabled = false;
+    tab.tabHeaderEl.dispatchEvent(new Event('click'));
+    f.emit('active-leaf-change', tab);
+    f.settings.Plugins[0].enabled = true;
+    tab.detach();
+    f.emit('layout-change');
+    tab.tabHeaderEl.dispatchEvent(new Event('click'));
+    await flush();
+    assert.deepEqual(f.state.loads, []);
     f.runtime.dispose();
 });

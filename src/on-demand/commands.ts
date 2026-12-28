@@ -17,7 +17,7 @@ interface Host {
     failed(id: string, error: unknown): void;
 }
 interface Metadata { id: string; name: string; icon?: string }
-interface Snapshot { version: string; commands: Metadata[] }
+interface Snapshot { version: string; commands: Metadata[]; viewTypes?: string[] }
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 export class OnDemandCommands {
@@ -43,21 +43,35 @@ export class OnDemandCommands {
                     if (!record(item) || typeof item.id !== 'string' || !item.id.startsWith(`${id}:`) || typeof item.name !== 'string' || (item.icon !== undefined && typeof item.icon !== 'string')) { valid = false; break; }
                     commands.push({ id: item.id, name: item.name, ...(typeof item.icon === 'string' ? { icon: item.icon } : {}) });
                 }
-                if (valid) this.cache.set(id, { version: entry.version, commands });
+                const viewTypes = Array.isArray(entry.viewTypes)
+                    ? entry.viewTypes.filter((type): type is string => typeof type === 'string' && Boolean(type.trim()))
+                    : undefined;
+                if (valid) this.cache.set(id, { version: entry.version, commands, viewTypes });
             }
         } catch (error) { if (!this.disposed) this.host.failed('', error); }
     }
 
-    async capture(id: string): Promise<void> {
+    viewTypes(id: string): string[] {
+        const snapshot = this.cache.get(id);
+        return snapshot && snapshot.version === this.host.manifestVersion(id) ? snapshot.viewTypes ?? [] : [];
+    }
+
+    // Commands disappear on unload, while view ownership becomes known during unload.
+    snapshot(id: string): Snapshot | undefined {
+        const version = this.host.manifestVersion(id);
+        if (version === undefined) return;
+        const commands = Object.values(this.host.registry.commands)
+            .filter(command => command.id.startsWith(`${id}:`) && this.wrappers.get(command.id) !== command)
+            .map(command => ({ id: command.id, name: command.name, ...(command.icon ? { icon: command.icon } : {}) }));
+        return { version, commands, viewTypes: this.viewTypes(id) };
+    }
+
+    async capture(id: string, snapshot?: Snapshot): Promise<void> {
         if (this.disposed) return;
         const generation = this.generation(id);
         try {
-            const version = this.host.manifestVersion(id);
-            if (version === undefined) return;
-            const commands = Object.values(this.host.registry.commands)
-                .filter(command => command.id.startsWith(`${id}:`) && this.wrappers.get(command.id) !== command)
-                .map(command => ({ id: command.id, name: command.name, ...(command.icon ? { icon: command.icon } : {}) }));
-            const next = { version, commands };
+            const next = snapshot ?? this.snapshot(id);
+            if (!next) return;
             // Serialize writes; a failed snapshot never replaces the previous cache. / 串行保存，失败不替换旧快照。
             const write = this.writes.then(async () => {
                 if (!this.live(id, generation)) return;
@@ -110,7 +124,8 @@ export class OnDemandCommands {
     /** 缓存是否可用于当前版本；Whether cached metadata matches the installed version. */
     ready(id: string): boolean {
         const snapshot = this.cache.get(id);
-        return Boolean(snapshot && snapshot.version === this.host.manifestVersion(id));
+        // A command-only cache from 1.2.48 needs one capture, even for a plugin with zero views.
+        return Boolean(snapshot?.viewTypes && snapshot.version === this.host.manifestVersion(id));
     }
 
     async trigger(id: string, commandId: string): Promise<void> {

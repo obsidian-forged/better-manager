@@ -9,6 +9,7 @@ import { CommandRegistry, OnDemandCommands } from './commands';
 import type { OnDemandSettings } from '../settings/data';
 import { Entry, EntryOptions, OnDemandSettingsHost, OnDemandSettingsModal } from './settings-modal';
 import { ondemandText } from './text';
+import { observeViewRemoval, ViewTriggers } from './views';
 
 export const ON_DEMAND_VIEW = 'bpm-on-demand';
 const CACHE_FILE = 'on-demand-commands.json';
@@ -17,11 +18,25 @@ class OnDemandCancelled extends Error {}
 const record = (value: unknown): value is Record<string, unknown> =>
     value !== null && typeof value === 'object' && !Array.isArray(value);
 
+function triggerMap(value: unknown): Record<string, string[]> {
+    const entries: [string, string[]][] = [];
+    if (record(value)) {
+        for (const [id, items] of Object.entries(value)) {
+            if (!Array.isArray(items)) continue;
+            const triggers = items.filter((item): item is string => typeof item === 'string').map(item => item.trim()).filter(Boolean);
+            if (triggers.length) entries.push([id, [...new Set(triggers)]]);
+        }
+    }
+    return Object.fromEntries(entries);
+}
+
 /** 按需加载：命令占位、休眠/唤醒与可选界面入口。
  * On-demand loading: command placeholders, sleep/wake and optional UI entries. */
 export class OnDemandRuntime implements OnDemandSettingsHost {
     readonly app: App;
     private readonly commands: OnDemandCommands;
+    private readonly views: ViewTriggers;
+    private readonly sleepingNow = new Set<string>();
     private readonly loaded = new Set<string>();
     private readonly lastActiveAt = new Map<string, number>();
     private readonly loading = new Map<string, Promise<void>>();
@@ -37,6 +52,7 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
 
     constructor(private readonly manager: Manager) {
         this.app = manager.app;
+        this.views = new ViewTriggers(this.app, type => this.handleView(type));
         const registry = (manager.app as unknown as { commands?: CommandRegistry }).commands;
         this.commands = new OnDemandCommands({
             registry: registry ?? { commands: {}, addCommand: command => command, removeCommand: () => {}, executeCommandById: () => false },
@@ -56,18 +72,28 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
         this.manager.registerEvent(this.app.workspace.on('file-menu', menu => { this.addMenuEntries(menu); }));
         this.manager.registerEvent(this.app.workspace.on('editor-menu', menu => { this.addMenuEntries(menu); }));
         const fileOpenRef = this.app.workspace.on('file-open', file => { if (file) this.handleFileOpen(file.name); });
-        const layoutRef = this.app.workspace.on('layout-change', () => { this.handleLayoutChange(); });
-        const activeLeafRef = this.app.workspace.on('active-leaf-change', () => { this.handleLayoutChange(); });
-        this.triggerEventRefs.push(fileOpenRef, layoutRef, activeLeafRef);
+        this.triggerEventRefs.push(fileOpenRef);
         this.manager.registerEvent(fileOpenRef);
-        this.manager.registerEvent(layoutRef);
-        this.manager.registerEvent(activeLeafRef);
         this.manager.addCommand({ id: 'open-on-demand-panel', name: this.text('openCommand'), callback: () => { this.openPanel(); } });
         await this.commands.initialize();
         if (this.disposed) return;
         this.syncAll();
-        if (this.app.workspace.layoutReady) this.ensureView();
-        else this.app.workspace.onLayoutReady(() => { if (!this.disposed) this.ensureView(); });
+        this.app.workspace.onLayoutReady(() => {
+            if (this.disposed) return;
+            // Obsidian sets layoutReady before emitting the initial active-leaf
+            // and layout events. Subscribe only after restored tabs are known.
+            if (this.modeIds().length) this.views.sync(false);
+            const layoutRef = this.app.workspace.on('layout-change', () => {
+                if (this.modeIds().length) this.views.sync(true);
+            });
+            const activeLeafRef = this.app.workspace.on('active-leaf-change', leaf => {
+                if (leaf) this.handleView(leaf.getViewState().type);
+            });
+            this.triggerEventRefs.push(layoutRef, activeLeafRef);
+            this.manager.registerEvent(layoutRef);
+            this.manager.registerEvent(activeLeafRef);
+            this.ensureView();
+        });
         this.pollTimer = window.setInterval(() => {
             this.syncAll();
             this.checkAutoUnload();
@@ -112,11 +138,10 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
     }
 
     async loadNow(id: string): Promise<void> {
-        if (this.disposed || !this.authorized(id) || this.isRunning(id)) return;
+        if (this.disposed || !this.authorized(id) || this.isRunning(id) || this.sleepingNow.has(id)) return;
         this.commands.beforeLoad(id);
         try {
             await this.ensureLoaded(id);
-            this.lastActiveAt.set(id, Date.now());
             await this.commands.afterLoad(id);
         } catch (error) {
             this.loaded.delete(id);
@@ -130,8 +155,6 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
 
     async unloadNow(id: string): Promise<void> {
         if (this.disposed || !this.configured(id) || !this.isRunning(id)) return;
-        this.loaded.delete(id);
-        this.lastActiveAt.delete(id);
         await this.sleep(id, false);
         this.syncAll();
     }
@@ -141,12 +164,14 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
         const value = this.normalizedSettings();
         const nextFiles = { ...(value.fileTriggers ?? {}) };
         const nextViews = { ...(value.viewTriggers ?? {}) };
+        if (JSON.stringify(nextFiles[id] ?? []) === JSON.stringify(fileTriggers)
+            && JSON.stringify(nextViews[id] ?? []) === JSON.stringify(viewTriggers)) return;
         if (fileTriggers.length > 0) nextFiles[id] = fileTriggers;
         else delete nextFiles[id];
         if (viewTriggers.length > 0) nextViews[id] = viewTriggers;
         else delete nextViews[id];
         this.manager.settings.ON_DEMAND = { ...value, fileTriggers: nextFiles, viewTriggers: nextViews };
-        await this.manager.saveSettings({ captureDevice: false });
+        await this.saveSettings();
     }
 
     private handleFileOpen(fileName: string): void {
@@ -158,7 +183,7 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
             if (!Array.isArray(suffixes) || suffixes.length === 0) continue;
             if (!this.authorized(id)) continue;
             const matched = suffixes.some(suffix => {
-                const s = suffix.trim().toLowerCase();
+                const s = typeof suffix === 'string' ? suffix.trim().toLowerCase() : '';
                 return s.length > 0 && lower.endsWith(s);
             });
             if (!matched) continue;
@@ -167,23 +192,14 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
         }
     }
 
-    private handleLayoutChange(): void {
-        if (this.disposed) return;
-        const triggers = this.manager.settings.ON_DEMAND?.viewTriggers;
-        if (!triggers) return;
-        const activeTypes = new Set<string>();
-        this.app.workspace.iterateAllLeaves(leaf => {
-            const viewType = leaf.getViewState()?.type;
-            if (viewType) activeTypes.add(viewType.toLowerCase());
-        });
-        for (const [id, viewTypes] of Object.entries(triggers)) {
-            if (!Array.isArray(viewTypes) || viewTypes.length === 0) continue;
-            if (!this.authorized(id)) continue;
-            const matched = viewTypes.some(vt => {
-                const v = vt.trim().toLowerCase();
-                return v.length > 0 && activeTypes.has(v);
-            });
-            if (!matched) continue;
+    private handleView(viewType: string): void {
+        if (this.disposed || !viewType || viewType === 'empty') return;
+        const type = viewType.toLowerCase();
+        const matches = (value: unknown) => typeof value === 'string' && value.trim().toLowerCase() === type;
+        for (const id of this.modeIds()) {
+            const extra = this.manager.settings.ON_DEMAND.viewTriggers?.[id];
+            if (!this.commands.viewTypes(id).some(matches) && !(Array.isArray(extra) && extra.some(matches))) continue;
+            if (!this.authorized(id) || this.sleepingNow.has(id) || this.loading.has(id)) continue;
             this.lastActiveAt.set(id, Date.now());
             if (!this.isRunning(id)) void this.loadNow(id);
         }
@@ -212,6 +228,8 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
         value.plugins = [...plugins].sort();
         this.manager.settings.ON_DEMAND = value;
         this.lastModes = new Set(value.plugins);
+        if (this.app.workspace.layoutReady && onDemand) this.views.sync(false);
+        if (!value.plugins.length) this.views.dispose();
         await this.saveSettings();
         if (onDemand) {
             if (this.canUse(id) && this.recordEnabled(id)) {
@@ -233,6 +251,9 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
         value.ribbon = patch.ribbon ?? value.ribbon;
         value.views = patch.views ?? value.views;
         value.menus = patch.menus ?? value.menus;
+        if (patch.autoUnloadMinutes !== undefined) {
+            value.autoUnloadMinutes = Number.isFinite(patch.autoUnloadMinutes) && patch.autoUnloadMinutes > 0 ? patch.autoUnloadMinutes : 0;
+        }
         this.manager.settings.ON_DEMAND = value;
         await this.saveSettings();
         this.ensureView();
@@ -311,6 +332,7 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
         this.pollTimer = undefined;
         for (const ref of this.triggerEventRefs) this.app.workspace.offref?.(ref);
         this.triggerEventRefs.length = 0;
+        this.views.dispose();
         for (const element of this.ribbon.values()) this.removeRibbonIcon(element);
         this.ribbon.clear();
         this.commands.dispose();
@@ -377,6 +399,7 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
                 throw new OnDemandCancelled();
             }
             this.loaded.add(id);
+            this.lastActiveAt.set(id, Date.now());
             this.syncAll();
         })();
         this.loading.set(id, task);
@@ -405,15 +428,34 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
             }
             return;
         }
-        await this.commands.afterLoad(id);
-        await this.stop(id, persist);
-        this.commands.arm(id);
+        await this.sleep(id, persist);
     }
 
     private async sleep(id: string, persist = true): Promise<void> {
-        await this.commands.capture(id);
-        await this.stop(id, persist);
-        this.commands.arm(id);
+        if (this.sleepingNow.has(id)) return;
+        this.sleepingNow.add(id);
+        try {
+            // A plugin may have opened a tab before the next layout-change.
+            if (this.app.workspace.layoutReady) this.views.sync(false);
+            const snapshot = this.commands.snapshot(id);
+            // disablePluginAndSave marks a live plugin as user-disabled and
+            // detaches its tabs. Unload first, then remove only the startup entry.
+            const { stopped, removed } = observeViewRemoval(this.app, () => this.manager.appPlugins.disablePlugin(id));
+            await stopped;
+            if (this.isRunning(id)) return;
+            this.loaded.delete(id);
+            this.lastActiveAt.delete(id);
+            if (persist && this.isPersisted(id)) await this.stop(id, true);
+            if (snapshot) {
+                if (removed.length) snapshot.viewTypes = removed;
+                await this.commands.capture(id, snapshot);
+            }
+            if (this.authorized(id)) this.commands.arm(id);
+        } catch (error) {
+            this.report(id, error, true);
+        } finally {
+            this.sleepingNow.delete(id);
+        }
     }
 
     private async stop(id: string, persist: boolean): Promise<void> {
@@ -448,6 +490,7 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
             if (!modes.has(id)) this.commands.disarm(id);
         }
         for (const id of modes) {
+            if (this.sleepingNow.has(id)) continue;
             if (this.isRunning(id)) this.commands.beforeLoad(id);
             else if (this.authorized(id) && this.commands.ready(id)) this.commands.arm(id);
             else this.commands.disarm(id);
@@ -455,6 +498,8 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
         const added = [...modes].filter(id => !this.lastModes.has(id));
         const removedAll = this.lastModes.size > 0 && modes.size === 0;
         const addedFirst = this.lastModes.size === 0 && modes.size > 0;
+        if (addedFirst && this.app.workspace.layoutReady) this.views.sync(false);
+        if (removedAll) this.views.dispose();
         this.lastModes = modes;
         // 配置同步可能在运行时增删按需项；视图只在过渡时调整。
         // Configuration sync may add or remove modes at runtime; adjust the view only on transitions.
@@ -564,6 +609,10 @@ export class OnDemandRuntime implements OnDemandSettingsHost {
             ribbon: source.ribbon !== false,
             views: source.views !== false,
             menus: source.menus !== false,
+            fileTriggers: triggerMap(source.fileTriggers),
+            viewTriggers: triggerMap(source.viewTriggers),
+            autoUnloadMinutes: typeof source.autoUnloadMinutes === 'number' && Number.isFinite(source.autoUnloadMinutes)
+                && source.autoUnloadMinutes > 0 ? source.autoUnloadMinutes : 0,
         };
     }
 
